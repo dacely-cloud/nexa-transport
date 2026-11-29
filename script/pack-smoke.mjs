@@ -15,9 +15,11 @@ try {
         join(directory, 'package.json'),
         JSON.stringify({ private: true, type: 'module' }),
     );
-    /** Consumers declare the pinned nexa-protocol themselves; npm refuses URL dependencies reached transitively. */
+    /** npm's root-only URL policy requires the consumer to declare both protocol pins directly. */
     const protocol = manifest.dependencies?.['nexa-protocol'];
     if (typeof protocol !== 'string') throw new Error('Missing pinned nexa-protocol dependency');
+    const connectorProtocol = manifest.dependencies?.['nerva-connector-protocol'];
+    if (typeof connectorProtocol !== 'string') throw new Error('Missing pinned nerva-connector-protocol dependency');
     execFileSync(
         'npm',
         [
@@ -28,12 +30,14 @@ try {
             '--allow-remote=root',
             archive,
             `nexa-protocol@${protocol}`,
+            `nerva-connector-protocol@${connectorProtocol}`,
         ],
         { cwd: directory, stdio: 'pipe' },
     );
     await writeFile(
         join(directory, 'consumer.ts'),
-        `import { NexaClient } from 'nexa-transport';
+        `import { ArtifactShareVisibility, ArtifactSnapshotIdentity, NexaClient } from 'nexa-transport';
+import type { ArtifactShareStatus, ArtifactShareTarget } from 'nexa-transport';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { AskResult } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type { ClientOptions } from 'nexa-transport/options';
@@ -54,6 +58,12 @@ function readFeedback(client: NexaClient): Promise<DesignCommentTextPage> {
     return client.call(Method.DesignCommentText, { id: 'layout', revision: '9007199254740993', pageId: null, commentId: 'note', offset: 0, limit: 2000 });
 }
 void readFeedback;
+function readShare(client: NexaClient, target: ArtifactShareTarget): Promise<ArtifactShareStatus> {
+    return client.getArtifactShare(target);
+}
+void readShare;
+void ArtifactShareVisibility.Private;
+void ArtifactSnapshotIdentity.maximumBytes;
 const group: WorkflowGroup | undefined = undefined;
 void group;
 function imageModel(snapshot: WorkflowRunSnapshot): string | undefined {
@@ -106,7 +116,8 @@ void TransportError;
         [
             '--input-type=module',
             '-e',
-            `import { NexaClient } from 'nexa-transport'; import { NexaMedia } from 'nexa-transport/media'; import { EventName } from 'nexa-transport/events'; import { RedTeamClient } from 'nexa-transport/redteam-client'; import { reverseSnapshot, reverseGraph } from 'nexa-protocol/schema/Validators.js'; import { Graphics } from 'nexa-protocol/graphics/Graphic.js'; import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js'; if (typeof NexaClient.connect !== 'function' || typeof RedTeamClient !== 'function' || reverseSnapshot(null) !== false || typeof reverseGraph !== 'function' || typeof Graphics.isValid !== 'function' || GatewayVersion.Current < GatewayVersion.Minimum || NexaMedia.base64(new Uint8Array([1,2,3])) !== 'AQID' || EventName.TurnEvent !== 'turn.event') throw new Error('Package exports failed');`,
+            `import { ArtifactShareVisibility, ArtifactSnapshotIdentity, NexaClient } from 'nexa-transport'; import { NexaMedia } from 'nexa-transport/media'; import { EventName } from 'nexa-transport/events'; import { RedTeamClient } from 'nexa-transport/redteam-client'; import { reverseSnapshot, reverseGraph } from 'nexa-protocol/schema/Validators.js'; import { Graphics } from 'nexa-protocol/graphics/Graphic.js'; import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js'; if (typeof NexaClient.connect !== 'function' || typeof RedTeamClient !== 'function' || reverseSnapshot(null) !== false || typeof reverseGraph !== 'function' || typeof Graphics.isValid !== 'function' || GatewayVersion.Current < GatewayVersion.Minimum || NexaMedia.base64(new Uint8Array([1,2,3])) !== 'AQID' || EventName.TurnEvent !== 'turn.event') throw new Error('Package exports failed');
+            if (ArtifactShareVisibility.Link !== 'link' || typeof ArtifactSnapshotIdentity.target !== 'function' || typeof NexaClient.prototype.publishArtifactSnapshot !== 'function' || typeof NexaClient.prototype.listArtifactShares !== 'function') throw new Error('Artifact sharing package exports failed');`,
         ],
         { cwd: directory, stdio: 'pipe' },
     );

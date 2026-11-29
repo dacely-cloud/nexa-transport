@@ -76,10 +76,9 @@ empty identifier list means none have been assigned or identified. The existing
 finding title is the custom report title. Decoding preserves missing information
 and never assigns vulnerability identifiers or fills in report claims.
 
-`NexaClient` is the root runtime export. Connection options, stream types, and
-most domain contracts have their own imports; they are not all re-exported at
-the root. Use the current [client API](client.md) rather than
-inventing convenience methods from an entry point name.
+Import `NexaClient` and `ArtifactShareVisibility` from `nexa-transport`.
+Connection options, stream types, and most domain contracts have their own
+imports. See the [client API](client.md) for documented methods.
 
 Browser applications use the same portable SDK as Node.js 22+ ESM consumers.
 Build with a bundler for bare package specifiers, or supply an appropriate import

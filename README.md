@@ -166,6 +166,29 @@ decoded in journal order against one fixed snapshot boundary; every record is
 validated, and failed reads cancel outstanding lookahead. The stored history is
 preserved in full.
 
+## Artifact sharing
+
+Archived attachments are private by default. For an attachment from
+`listSessionFiles`, pass its session key and attachment ID to
+`getArtifactShare`, `setArtifactShare`, or `rotateArtifactShare`. The SDK
+reports availability through `supportsArtifactShares`.
+
+For a selected source or reconstructed website without a saved attachment, use
+`supportsArtifactSnapshots` and `publishArtifactSnapshot(source, bytes, options)`.
+`ArtifactSnapshotIdentity.target(source, bytes)` derives the private lookup for
+the exact revision. The snapshot path accepts up to 10 MiB through the binary
+transport and starts private until the owner explicitly publishes it.
+
+Set `visibility: 'link'` to publish an artifact-only link. Anyone with the
+returned token can open the artifact. Pass the token as the `artefact` query
+parameter on the site's `/share` page. Set `visibility: 'private'` to revoke
+access, or use `rotateArtifactShare` to replace the token while keeping the
+artifact link-visible.
+
+On gateways advertising `supportsArtifactShareList`, `listArtifactShares()`
+returns the authenticated owner's active links with their private targets and
+public descriptors.
+
 ## Streaming
 
 ```ts

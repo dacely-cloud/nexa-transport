@@ -70,6 +70,25 @@ import { SessionFilePager } from './SessionFilePager.js';
 import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js';
 import type { SessionFileListParams } from 'nexa-protocol/gateway/interface/SessionFileListParams.js';
 import type { SessionFilePage } from 'nexa-protocol/gateway/interface/SessionFilePage.js';
+import type {
+    ArtifactOwnedShare,
+    ArtifactShareListResult,
+    ArtifactShareSetParams,
+    ArtifactShareStatus,
+    ArtifactShareTarget,
+    ArtifactSnapshotPublication,
+    ArtifactSnapshotSource,
+} from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
+export { ArtifactShareVisibility } from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
+export { ArtifactSnapshotIdentity } from 'nexa-protocol/artifacts/ArtifactSnapshotIdentity.js';
+export type {
+    ArtifactOwnedShare,
+    ArtifactShareSetParams,
+    ArtifactShareStatus,
+    ArtifactShareTarget,
+    ArtifactSnapshotPublication,
+    ArtifactSnapshotSource,
+} from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
 import { RedTeamClient, type RedTeamRequestMap } from '../redteam/RedTeamClient.js';
 import {
     RedTeamMethod,
@@ -216,6 +235,103 @@ export class NexaClient implements ClientConnection {
         progress?: (receivedBytes: number, totalBytes: number) => void,
     ): Promise<ReceivedAttachment> {
         return SessionHistoryReader.download(this, id, attachmentId, signal, progress);
+    }
+
+    /** Whether this connected gateway advertises the artifact sharing controls. */
+    public get supportsArtifactShares(): boolean {
+        const methods: readonly string[] | undefined = this.#hello?.features.methods;
+        return (
+            this.connected &&
+            methods?.includes(Method.ArtifactsShareGet) === true &&
+            methods.includes(Method.ArtifactsShareSet) &&
+            methods.includes(Method.ArtifactsShareRotate)
+        );
+    }
+
+    /** Whether this connected gateway can list the authenticated owner's active links. */
+    public get supportsArtifactShareList(): boolean {
+        return (
+            this.connected &&
+            this.#hello?.features.methods.includes(Method.ArtifactsShareList) === true
+        );
+    }
+
+    /** Lists active public links for the authenticated owner. */
+    public async listArtifactShares(
+        options: CallOptions = {},
+    ): Promise<readonly ArtifactOwnedShare[]> {
+        const result: ArtifactShareListResult = await this.call(
+            Method.ArtifactsShareList,
+            {},
+            options,
+        );
+        return result.shares;
+    }
+
+    /** Reads the sharing setting and any current link token for one owned revision. */
+    public getArtifactShare(
+        target: ArtifactShareTarget,
+        options: CallOptions = {},
+    ): Promise<ArtifactShareStatus> {
+        return this.call(Method.ArtifactsShareGet, target, options);
+    }
+
+    /** Sets the file's visibility. Private visibility immediately revokes its anonymous link. */
+    public setArtifactShare(
+        params: ArtifactShareSetParams,
+        options: CallOptions = {},
+    ): Promise<ArtifactShareStatus> {
+        return this.call(Method.ArtifactsShareSet, params, options);
+    }
+
+    /** Replaces the current public link token and revokes the previous token. */
+    public rotateArtifactShare(
+        target: ArtifactShareTarget,
+        options: CallOptions = {},
+    ): Promise<ArtifactShareStatus> {
+        return this.call(Method.ArtifactsShareRotate, target, options);
+    }
+
+    /** Whether the gateway accepts explicitly selected reconstructed artifact bytes. */
+    public get supportsArtifactSnapshots(): boolean {
+        return (
+            this.supportsArtifactShares &&
+            this.hello.features.binaryMedia === true &&
+            this.hello.features.methods.includes(Method.ArtifactsSharePublishSnapshot)
+        );
+    }
+
+    /** Publishes a bounded source revision from an owned conversation via the raw byte transport. */
+    public async publishArtifactSnapshot(
+        source: ArtifactSnapshotSource,
+        bytes: Uint8Array,
+        options: CallOptions = {},
+    ): Promise<ArtifactSnapshotPublication> {
+        if (!this.connected) {
+            throw new TransportError(TransportErrorCode.Closed, 'Client is not connected');
+        }
+        if (!this.supportsArtifactSnapshots) {
+            throw new TransportError(
+                TransportErrorCode.Protocol,
+                'Captured artifact sharing requires an updated NEXA gateway',
+            );
+        }
+        try {
+            return await this.#call(
+                Method.ArtifactsSharePublishSnapshot,
+                {
+                    sessionId: source.sessionId,
+                    filename: source.filename,
+                    mimeType: source.mimeType,
+                    data: '',
+                },
+                options,
+                (requestId: string): Uint8Array<ArrayBuffer> =>
+                    BinaryEnvelope.encodeArtifactSnapshot(requestId, source, bytes),
+            );
+        } catch (error: unknown) {
+            rethrow(error);
+        }
     }
 
     #socket: WebSocket;
