@@ -47,6 +47,8 @@ export interface AttachedEnvironmentRequestContext {
  * line for the platform shell; with `argv`, `command` is the program and `argv` its arguments.
  * Throw {@link AttachedEnvironmentFailure} to answer with an error code; any other error is
  * answered as `failed`. Each handler decides what it is willing to run: Nexa never widens it.
+ * A handler that opts in to scoped execution must enforce the requested deadline and only confirm
+ * cleanup after joining the exact command's entire owned process tree.
  */
 export interface AttachedEnvironmentHandlers {
     /** Runs a command to completion and returns its exit status and output. */
@@ -165,6 +167,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     readonly #lifetime: AbortController = new AbortController();
     readonly #running: Set<Promise<void>> = new Set();
     #environment: AttachedEnvironment;
+    #verification: AttachEnvironmentParams['verification'];
     #generation: AbortController = new AbortController();
     #unsubscribeReconnect: (() => void) | null = null;
 
@@ -174,12 +177,14 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         handlers: AttachedEnvironmentHandlers,
         options: AttachedEnvironmentHostOptions,
         environment: AttachedEnvironment,
+        verification: AttachEnvironmentParams['verification'],
     ) {
         this.#client = client;
         this.#definition = definition;
         this.#handlers = handlers;
         this.#options = options;
         this.#environment = environment;
+        this.#verification = verification;
     }
 
     /** Whether the client's gateway serves attached environments. */
@@ -212,9 +217,13 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 'Attached environments require an updated Nexa gateway',
             );
         }
+        const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
+            client,
+            definition,
+        );
         const environment: AttachedEnvironment = await client.call(
             Method.EnvironmentsAttach,
-            definition,
+            params,
         );
         const host: AttachedEnvironmentHost = new AttachedEnvironmentHost(
             client,
@@ -222,6 +231,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             handlers,
             options,
             environment,
+            params.verification,
         );
         host.#listen();
         if (options.reattach !== false) {
@@ -230,6 +240,20 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             });
         }
         return host;
+    }
+
+    static #attachParams(
+        client: NexaClient,
+        definition: AttachEnvironmentParams,
+    ): AttachEnvironmentParams {
+        if (
+            client.hello.features.attachedScopedExec === true ||
+            definition.verification === undefined
+        ) {
+            return definition;
+        }
+        const { verification: _verification, ...legacy } = definition;
+        return legacy;
     }
 
     /** The environment as currently attached. */
@@ -301,10 +325,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         this.#generation.abort();
         this.#generation = new AbortController();
         try {
-            this.#environment = await this.#client.call(
-                Method.EnvironmentsAttach,
+            const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
+                this.#client,
                 this.#definition,
             );
+            this.#environment = await this.#client.call(Method.EnvironmentsAttach, params);
+            this.#verification = params.verification;
         } catch (error: unknown) {
             this.#report(error);
             return;
@@ -358,7 +384,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     ): Promise<AttachedEnvironmentResult> {
         switch (operation.kind) {
             case 'exec':
-                return this.#handlers.exec(operation, context);
+                return this.#exec(operation, context);
             case 'read':
                 return this.#handlers.read(operation, context);
             case 'write':
@@ -370,6 +396,27 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             case 'remove':
                 return this.#handlers.remove(operation, context);
         }
+    }
+
+    async #exec(
+        operation: AttachedEnvironmentExec,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentExecResult> {
+        if (operation.verification !== undefined && operation.verification !== this.#verification) {
+            throw new AttachedEnvironmentFailure(
+                'denied',
+                'Scoped execution was not negotiated for this attachment',
+            );
+        }
+        if (operation.verification !== undefined && operation.timeoutMs === undefined) {
+            throw new AttachedEnvironmentFailure('denied', 'Scoped execution requires a deadline');
+        }
+        const result: AttachedEnvironmentExecResult = await this.#handlers.exec(operation, context);
+        if (operation.verification === undefined && result.cleanup !== undefined) {
+            const { cleanup: _cleanup, ...legacy } = result;
+            return legacy;
+        }
+        return result;
     }
 
     #report(error: unknown): void {

@@ -145,6 +145,12 @@ export class NodeDirectoryEnvironment implements AttachedEnvironmentHandlers {
         operation: AttachedEnvironmentExec,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentExecResult> {
+        if (operation.verification !== undefined) {
+            throw new AttachedEnvironmentFailure(
+                'denied',
+                'The directory runner cannot confirm owned process-tree cleanup',
+            );
+        }
         const cwd: string = this.#path(operation.cwd);
         context.signal.throwIfAborted();
         const windows: boolean = process.platform === 'win32';

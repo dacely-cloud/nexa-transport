@@ -1,13 +1,16 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type {
-    AttachedEnvironment,
-    AttachedEnvironmentExecResult,
-    AttachedEnvironmentRequestData,
-    AttachedEnvironmentResult,
+import {
+    AttachedEnvironmentCleanup,
+    AttachedEnvironmentVerification,
+    type AttachedEnvironment,
+    type AttachedEnvironmentExecResult,
+    type AttachedEnvironmentRequestData,
+    type AttachedEnvironmentResult,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
+import { environmentsRespondParams } from 'nexa-protocol/schema/Validators.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import {
@@ -24,20 +27,27 @@ import { hello, TestGateway, type Request } from './Support.js';
 
 /** A gateway peer that attaches environments and records every answer it receives. */
 class EnvironmentGateway {
-    public readonly gateway: TestGateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, attachedEnvironments: true },
-    });
+    public readonly gateway: TestGateway;
+    public readonly attachments: Request[] = [];
     public readonly answers: Request[] = [];
     public readonly detached: string[] = [];
     #socket: WebSocket | undefined;
     #next: number = 0;
     readonly #waiters: Map<string, (result: JsonValue) => void> = new Map();
 
-    public constructor() {
+    public constructor(scoped: boolean = false) {
+        this.gateway = new TestGateway({
+            ...hello,
+            features: {
+                ...hello.features,
+                attachedEnvironments: true,
+                ...(scoped ? { attachedScopedExec: true } : {}),
+            },
+        });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
             this.#socket = socket;
             if (request.method === 'environments.attach') {
+                this.attachments.push(request);
                 this.#next += 1;
                 const environment: AttachedEnvironment = {
                     id: `attached:test-${String(this.#next)}`,
@@ -125,8 +135,8 @@ afterEach(async (): Promise<void> => {
 });
 
 /** Connects a client to a fresh environment-serving peer. */
-async function connect(): Promise<NexaClient> {
-    peer = new EnvironmentGateway();
+async function connect(scoped: boolean = false): Promise<NexaClient> {
+    peer = new EnvironmentGateway(scoped);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
@@ -143,6 +153,49 @@ describe('environment.request events', (): void => {
             isEventData('environment.request', { ...valid, operation: { kind: 'format' } }),
         ).toBe(false);
         expect(isEventData('environment.request', { ...valid, requestId: '' })).toBe(false);
+    });
+
+    it('accepts only the defined scoped execution and cleanup values', (): void => {
+        const exec: AttachedEnvironmentRequestData = {
+            environmentId: 'attached:one',
+            requestId: 'request-1',
+            operation: {
+                kind: 'exec',
+                command: 'make test',
+                cwd: '/work',
+                timeoutMs: 80_000,
+                verification: AttachedEnvironmentVerification.ProcessTreeV1,
+            },
+        };
+        expect(isEventData('environment.request', exec)).toBe(true);
+        expect(
+            isEventData('environment.request', {
+                ...exec,
+                operation: { ...exec.operation, verification: 'unknown' },
+            }),
+        ).toBe(false);
+        const result: AttachedEnvironmentExecResult = {
+            kind: 'exec',
+            exitCode: null,
+            signal: 'SIGTERM',
+            timedOut: true,
+            stdout: '',
+            stderr: '',
+            cleanup: AttachedEnvironmentCleanup.Confirmed,
+        };
+        expect(environmentsRespondParams({ requestId: exec.requestId, result })).toBe(true);
+        expect(
+            environmentsRespondParams({
+                requestId: exec.requestId,
+                result: { ...result, cleanup: AttachedEnvironmentCleanup.Unconfirmed },
+            }),
+        ).toBe(true);
+        expect(
+            environmentsRespondParams({
+                requestId: exec.requestId,
+                result: { ...result, cleanup: 'maybe' },
+            }),
+        ).toBe(false);
     });
 });
 
@@ -197,6 +250,79 @@ describe('AttachedEnvironmentHost', (): void => {
         await host.detach();
         expect(peer?.detached).toEqual(['attached:test-1']);
     });
+
+    it.each([false, true])(
+        'sends scoped capability and cleanup only within a negotiated attachment (%s)',
+        async (scoped: boolean): Promise<void> => {
+            const connected: NexaClient = await connect(scoped);
+            const verification: AttachedEnvironmentVerification =
+                AttachedEnvironmentVerification.ProcessTreeV1;
+            const seen: string[] = [];
+            const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                { name: 'CI', platform: 'linux', root: '/work', verification },
+                {
+                    ...handlers(),
+                    exec: (operation, context): Promise<AttachedEnvironmentExecResult> => {
+                        seen.push(context.requestId);
+                        return Promise.resolve({
+                            kind: 'exec',
+                            exitCode: 0,
+                            signal: null,
+                            timedOut: false,
+                            stdout: operation.command,
+                            stderr: '',
+                            cleanup: AttachedEnvironmentCleanup.Confirmed,
+                        });
+                    },
+                },
+            );
+            expect(peer?.attachments[0]?.params['verification']).toBe(
+                scoped ? verification : undefined,
+            );
+            const base: AttachedEnvironmentRequestData = {
+                environmentId: host.id,
+                requestId: 'regular',
+                operation: { kind: 'exec', command: 'make test', cwd: '/work' },
+            };
+            const gateway: EnvironmentGateway | undefined = peer;
+            if (gateway === undefined) {
+                throw new Error('Missing the attached gateway fixture');
+            }
+            expect(await gateway.ask(base)).not.toHaveProperty('cleanup');
+            const result: JsonValue = await gateway.ask({
+                ...base,
+                requestId: 'scoped',
+                operation: {
+                    kind: 'exec',
+                    command: 'make test',
+                    cwd: '/work',
+                    timeoutMs: 80_000,
+                    verification,
+                },
+            });
+            expect(result).toMatchObject(
+                scoped ? { kind: 'exec', cleanup: 'confirmed' } : { kind: 'error', code: 'denied' },
+            );
+            expect(seen).toEqual(scoped ? ['regular', 'scoped'] : ['regular']);
+            if (scoped) {
+                expect(
+                    await gateway.ask({
+                        ...base,
+                        requestId: 'no-deadline',
+                        operation: {
+                            kind: 'exec',
+                            command: 'make test',
+                            cwd: '/work',
+                            verification,
+                        },
+                    }),
+                ).toMatchObject({ kind: 'error', code: 'denied' });
+                expect(seen).toEqual(['regular', 'scoped']);
+            }
+            await host.detach();
+        },
+    );
 
     it('turns thrown failures into error answers', async (): Promise<void> => {
         const connected: NexaClient = await connect();
@@ -329,6 +455,22 @@ describe('NodeDirectoryEnvironment', (): void => {
         environment: { id: 'attached:local', name: 'local', platform: 'linux', root: '/' },
         requestId: 'local',
     };
+
+    it('declines scoped commands with no verified process-tree backend', async (): Promise<void> => {
+        const local: NodeDirectoryEnvironment = await served();
+        await expect(
+            local.exec(
+                {
+                    kind: 'exec',
+                    command: 'must-not-run',
+                    cwd: local.root,
+                    timeoutMs: 1_000,
+                    verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                },
+                context,
+            ),
+        ).rejects.toMatchObject({ code: 'denied' });
+    });
 
     it('reports exit codes and output of shell commands and argv programs', async (): Promise<void> => {
         const local: NodeDirectoryEnvironment = await served();
