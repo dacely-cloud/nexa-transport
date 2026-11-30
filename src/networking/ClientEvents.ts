@@ -6,6 +6,7 @@ import type { SessionFilePage } from 'nexa-protocol/gateway/interface/SessionFil
 import type { Method } from 'nexa-protocol/gateway/Method.js';
 import type { ResultOf } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
+import type { UnreadableHistoryRecord } from './HistoryRecordDecoder.js';
 
 /** A validated envelope retaining the complete JSON payload. */
 export interface GatewayEvent {
@@ -46,6 +47,10 @@ export interface SavedHistorySnapshot {
     readonly records: readonly SessionHistoryRecord[];
     /** Complete byte boundary for the next incremental read. */
     readonly endCursor: string;
+    /** The first saved lines this read withheld because they could not be trusted. */
+    readonly unreadable: readonly UnreadableHistoryRecord[];
+    /** How many saved lines this read withheld in total. */
+    readonly unreadableCount: number;
 }
 
 /** Saved history, live tasks and downloadable files for a subscribed session. */

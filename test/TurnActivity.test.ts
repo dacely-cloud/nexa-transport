@@ -153,7 +153,19 @@ it('validates stage names and bounded activity at the untrusted wire boundary', 
     expect(
         turnEvent({
             ...data,
-            event: { ...data.event, activity: { ...data.event.activity, detail: 'x'.repeat(301) } },
+            event: {
+                ...data.event,
+                activity: { ...data.event.activity, detail: 'x'.repeat(1000) },
+            },
+        }),
+    ).toBe(true);
+    expect(
+        turnEvent({
+            ...data,
+            event: {
+                ...data.event,
+                activity: { ...data.event.activity, detail: 'x'.repeat(1001) },
+            },
         }),
     ).toBe(false);
 });

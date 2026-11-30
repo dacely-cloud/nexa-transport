@@ -83,7 +83,12 @@ export class SessionHistoryReader {
                 cursor = page.nextCursor;
             }
             journal.finish();
-            return { records, endCursor: endCursor ?? cursor };
+            return {
+                records,
+                endCursor: endCursor ?? cursor,
+                unreadable: journal.unreadable,
+                unreadableCount: journal.unreadableCount,
+            };
         } finally {
             pages.close();
         }

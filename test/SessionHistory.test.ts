@@ -220,21 +220,48 @@ it.each(['boundary', 'cursor', 'short', 'missing-newline'])(
         gateway.handler = reply;
         expect(
             await connected.readHistorySnapshot('saved', String(Buffer.byteLength(text))),
-        ).toEqual({ records: [], endCursor: String(Buffer.byteLength(text)) });
+        ).toEqual({
+            records: [],
+            endCursor: String(Buffer.byteLength(text)),
+            unreadable: [],
+            unreadableCount: 0,
+        });
     },
 );
 
+it('rejects an incomplete saved line, because the byte stream itself is cut short', async (): Promise<void> => {
+    const connected: NexaClient = await connect(
+        '{"id":"event","at":1000,"kind":"event","data":{}}',
+        1000,
+    );
+    await expect(connected.readHistory('saved')).rejects.toThrow('Incomplete saved history record');
+});
+
 it.each([
-    '{"id":"event","at":1000,"kind":"event","data":{}}\n',
-    '{"id":"event","at":1000,"kind":"event","data":{}}',
-    '{"id":"event","at":1000,"kind":"event","data":{"streamId":"stream","event":{"type":"text","text":"answer"}}}\n'.repeat(
-        2,
-    ),
+    ['invalid', '{"id":"event","at":1000,"kind":"event","data":{}}\n'],
+    [
+        'duplicate',
+        '{"id":"event","at":1000,"kind":"event","data":{"streamId":"stream","event":{"type":"text","text":"answer"}}}\n'.repeat(
+            2,
+        ),
+    ],
 ])(
-    'rejects incomplete, invalid, and duplicated history without silently dropping content',
-    async (text: string): Promise<void> => {
+    'withholds a %s saved line and reports it instead of failing the conversation',
+    async (reason: string, text: string): Promise<void> => {
         const connected: NexaClient = await connect(text, 1000);
-        await expect(connected.readHistory('saved')).rejects.toThrow();
+        const snapshot = await connected.readHistorySnapshot('saved');
+        expect(snapshot.unreadableCount).toBe(1);
+        expect(snapshot.unreadable).toEqual([
+            {
+                line: reason === 'duplicate' ? 2 : 1,
+                reason,
+                id: 'event',
+                ...(reason === 'duplicate' ? { after: 'event' } : {}),
+            },
+        ]);
+        expect(snapshot.records.map((record: SessionHistoryRecord): string => record.id)).toEqual(
+            reason === 'duplicate' ? ['event'] : [],
+        );
     },
 );
 
@@ -258,10 +285,17 @@ it('returns a complete cursor and reads only records after a prior snapshot', as
         'saved',
         Buffer.byteLength(prefix).toString(),
     );
-    expect(snapshot).toEqual({ records: [second], endCursor: Buffer.byteLength(text).toString() });
+    expect(snapshot).toEqual({
+        records: [second],
+        endCursor: Buffer.byteLength(text).toString(),
+        unreadable: [],
+        unreadableCount: 0,
+    });
     expect(await connected.readHistorySnapshot('saved', snapshot.endCursor)).toEqual({
         records: [],
         endCursor: snapshot.endCursor,
+        unreadable: [],
+        unreadableCount: 0,
     });
     expect(gateway?.requests[1]?.params['cursor']).toBe(Buffer.byteLength(prefix).toString());
 });
