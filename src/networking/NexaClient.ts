@@ -821,6 +821,17 @@ export class NexaClient implements ClientConnection {
             );
         }
         if (
+            method === Method.SessionsRetry &&
+            (('model' in params && params.model !== undefined) ||
+                ('maestro' in params && params.maestro !== undefined)) &&
+            this.#hello?.features.conversationRetryModel !== true
+        ) {
+            throw new TransportError(
+                TransportErrorCode.Protocol,
+                'Choosing a model or Maestro goal for a saved reply requires an updated Nexa gateway',
+            );
+        }
+        if (
             (method === Method.AgentAsk ||
                 method === Method.AgentStream ||
                 method === Method.SessionsRetry) &&

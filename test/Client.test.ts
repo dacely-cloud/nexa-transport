@@ -1,6 +1,10 @@
 import { WorkerState, type WorkerStatus } from 'nexa-protocol/agent/WorkerStatusTypes.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { AskResult } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
+import type {
+    ConversationRetryParams,
+    ConversationRetryResult,
+} from 'nexa-protocol/gateway/ConversationTypes.js';
 import type { TokenUsage } from 'nexa-protocol/providers/Types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
@@ -24,6 +28,61 @@ async function connect(): Promise<NexaClient> {
     return client;
 }
 describe('Nexa websocket lifetimes', (): void => {
+    it.each([false, true])(
+        'preserves saved-reply routing only on a gateway that supports it (supported=%s)',
+        async (supported: boolean): Promise<void> => {
+            gateway = new TestGateway({
+                ...hello,
+                features: {
+                    ...hello.features,
+                    ...(supported ? { conversationRetryModel: true } : {}),
+                },
+            });
+            client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
+            const retry: ConversationRetryParams = {
+                id: 'source',
+                message: { kind: 'response', key: 'original' },
+                mode: 'regenerate',
+                requestId: '73e64fa7-3fcb-4d10-a755-2453896c6337',
+                targetTimeSeconds: 1800,
+            };
+            const routed: ConversationRetryParams = {
+                ...retry,
+                model: { source: 'maestro', provider: 'nerva', model: 'maestro' },
+                maestro: { goal: 'balanced' },
+            };
+            if (!supported) {
+                const before: number = gateway.requests.length;
+                await expect(client.call(Method.SessionsRetry, routed)).rejects.toThrow(
+                    'Choosing a model or Maestro goal for a saved reply requires an updated Nexa gateway',
+                );
+                expect(gateway.requests).toHaveLength(before);
+            }
+            const response: ConversationRetryResult = {
+                session: {
+                    id: 'version',
+                    userId: 'test',
+                    agentId: 'nexa',
+                    title: 'Version',
+                    participants: [],
+                    createdAt: 1,
+                    updatedAt: 1,
+                    conversationId: null,
+                    messageCount: 0,
+                    usage: { inputTokens: 0, outputTokens: 0 },
+                },
+                started: true,
+                streamId: retry.requestId,
+            };
+            const sent: ConversationRetryParams = supported ? routed : retry;
+            gateway.handler = (socket: WebSocket, request: Request): void => {
+                expect(request.params).toEqual(sent);
+                socket.send(JSON.stringify({ id: request.id, ok: true, result: response }));
+            };
+            await expect(client.call(Method.SessionsRetry, sent)).resolves.toEqual(response);
+        },
+    );
+
     it.each([false, true])(
         'rejects unsupported AI completion audits (stream=%s)',
         async (streaming: boolean): Promise<void> => {
