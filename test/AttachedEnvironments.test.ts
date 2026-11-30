@@ -3,9 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     AttachedEnvironmentCleanup,
+    AttachedEnvironmentProcesses,
+    AttachedEnvironmentReplication,
     AttachedEnvironmentVerification,
     type AttachedEnvironment,
     type AttachedEnvironmentExecResult,
+    type AttachedEnvironmentPromotedResult,
+    type AttachedEnvironmentReplicate,
     type AttachedEnvironmentRequestData,
     type AttachedEnvironmentResult,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
@@ -17,6 +21,8 @@ import {
     AttachedEnvironmentFailure,
     AttachedEnvironmentHost,
     type AttachedEnvironmentHandlers,
+    type AttachedEnvironmentReplicaProvider,
+    type AttachedEnvironmentReplicaSource,
     type AttachedEnvironmentRequestContext,
 } from '../src/environments/AttachedEnvironmentHost.js';
 import { AttachedEnvironmentResults } from '../src/environments/AttachedEnvironmentResults.js';
@@ -31,17 +37,20 @@ class EnvironmentGateway {
     public readonly attachments: Request[] = [];
     public readonly answers: Request[] = [];
     public readonly detached: string[] = [];
+    /** Whether `environments.respond` answers accepted; false plays a cancelled request. */
+    public accept: boolean = true;
     #socket: WebSocket | undefined;
     #next: number = 0;
     readonly #waiters: Map<string, (result: JsonValue) => void> = new Map();
 
-    public constructor(scoped: boolean = false) {
+    public constructor(scoped: boolean = false, replicas: boolean = false) {
         this.gateway = new TestGateway({
             ...hello,
             features: {
                 ...hello.features,
                 attachedEnvironments: true,
                 ...(scoped ? { attachedScopedExec: true } : {}),
+                ...(replicas ? { attachedReplicas: true } : {}),
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -49,11 +58,15 @@ class EnvironmentGateway {
             if (request.method === 'environments.attach') {
                 this.attachments.push(request);
                 this.#next += 1;
+                const replication: JsonValue | undefined = request.params['replication'];
+                const replicaOf: JsonValue | undefined = request.params['replicaOf'];
                 const environment: AttachedEnvironment = {
                     id: `attached:test-${String(this.#next)}`,
                     name: String(request.params['name']),
                     platform: 'linux',
                     root: String(request.params['root']),
+                    ...(replication === 'filesystem-v1' ? { replication } : {}),
+                    ...(typeof replicaOf === 'string' ? { replicaOf } : {}),
                 };
                 socket.send(JSON.stringify({ id: request.id, ok: true, result: environment }));
                 return;
@@ -61,7 +74,7 @@ class EnvironmentGateway {
             if (request.method === 'environments.respond') {
                 this.answers.push(request);
                 socket.send(
-                    JSON.stringify({ id: request.id, ok: true, result: { accepted: true } }),
+                    JSON.stringify({ id: request.id, ok: true, result: { accepted: this.accept } }),
                 );
                 const requestId: string = String(request.params['requestId']);
                 const result: JsonValue | undefined = request.params['result'];
@@ -135,8 +148,8 @@ afterEach(async (): Promise<void> => {
 });
 
 /** Connects a client to a fresh environment-serving peer. */
-async function connect(scoped: boolean = false): Promise<NexaClient> {
-    peer = new EnvironmentGateway(scoped);
+async function connect(scoped: boolean = false, replicas: boolean = false): Promise<NexaClient> {
+    peer = new EnvironmentGateway(scoped, replicas);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
@@ -410,6 +423,302 @@ describe('AttachedEnvironmentHost', (): void => {
         expect(observed?.aborted).toBe(true);
         expect(host.active).toBe(0);
         expect(peer?.answers).toHaveLength(0);
+    });
+});
+
+/** Whether `value` is an operation result the wire schema accepts. */
+function isResult(value: unknown): value is AttachedEnvironmentResult {
+    return environmentsRespondParams({ requestId: 'check', result: value });
+}
+
+/** The replica id in a `replica` answer; throws for any other answer. */
+function replicaIdOf(answer: JsonValue | undefined): string {
+    if (!isResult(answer) || answer.kind !== 'replica') {
+        throw new Error(`Expected a replica answer, got ${JSON.stringify(answer)}`);
+    }
+    return answer.environment.id;
+}
+
+/** A replica provider over in-memory copies that records what it was asked. */
+class FakeReplicas implements AttachedEnvironmentReplicaProvider<string> {
+    public readonly replication: AttachedEnvironmentReplication =
+        AttachedEnvironmentReplication.FilesystemV1;
+    public readonly made: string[] = [];
+    public readonly promoted: string[] = [];
+    public readonly discarded: string[] = [];
+    public readonly logs: Map<string, string[]> = new Map();
+    public refusal: AttachedEnvironmentFailure | undefined;
+    public promoteFailure: AttachedEnvironmentFailure | undefined;
+
+    public replicate(
+        operation: AttachedEnvironmentReplicate,
+    ): Promise<AttachedEnvironmentReplicaSource<string>> {
+        if (this.refusal !== undefined) {
+            return Promise.reject(this.refusal);
+        }
+        const handle: string = `copy-${String(this.made.length + 1)}`;
+        this.made.push(operation.label === undefined ? handle : `${handle} ${operation.label}`);
+        const log: string[] = [];
+        this.logs.set(handle, log);
+        return Promise.resolve({
+            definition: {
+                name: `Replica ${handle}`,
+                platform: 'linux',
+                root: '/work',
+                replication: AttachedEnvironmentReplication.FilesystemV1,
+            },
+            handlers: handlers(log),
+            processes: AttachedEnvironmentProcesses.NotCarried,
+            replica: handle,
+        });
+    }
+
+    public promote(replica: string): Promise<AttachedEnvironmentPromotedResult> {
+        if (this.promoteFailure !== undefined) {
+            return Promise.reject(this.promoteFailure);
+        }
+        this.promoted.push(replica);
+        return Promise.resolve({
+            kind: 'promoted',
+            processes: AttachedEnvironmentProcesses.NotCarried,
+            written: 2,
+            deleted: 1,
+            bytes: 10,
+        });
+    }
+
+    public discard(replica: string): Promise<void> {
+        this.discarded.push(replica);
+        return Promise.resolve();
+    }
+}
+
+describe('AttachedEnvironmentHost replicas', (): void => {
+    /** Attaches a source served by `replicas` on a gateway that does or does not serve replicas. */
+    async function source(
+        replicas: FakeReplicas,
+        gatewayReplicas: boolean = true,
+    ): Promise<{ readonly host: AttachedEnvironmentHost; readonly gateway: EnvironmentGateway }> {
+        const connected: NexaClient = await connect(false, gatewayReplicas);
+        const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            connected,
+            { name: 'Task', platform: 'linux', root: '/work', replicaOf: 'attached:elsewhere' },
+            handlers(),
+            { replicas },
+        );
+        if (peer === undefined) {
+            throw new Error('Missing the attached gateway fixture');
+        }
+        return { host, gateway: peer };
+    }
+
+    it('declares replication only with a provider on a gateway that serves replicas', async (): Promise<void> => {
+        const legacy: { readonly gateway: EnvironmentGateway } = await source(
+            new FakeReplicas(),
+            false,
+        );
+        expect(legacy.gateway.attachments[0]?.params).toEqual({
+            name: 'Task',
+            platform: 'linux',
+            root: '/work',
+        });
+        client?.close();
+        await peer?.gateway.close();
+        const connected: NexaClient = await connect(false, true);
+        await AttachedEnvironmentHost.attach(
+            connected,
+            {
+                name: 'Plain',
+                platform: 'linux',
+                root: '/work',
+                replication: AttachedEnvironmentReplication.FilesystemV1,
+            },
+            handlers(),
+        );
+        expect(peer?.attachments[0]?.params).not.toHaveProperty('replication');
+        const answered: JsonValue = await (peer as EnvironmentGateway).ask({
+            environmentId: 'attached:test-1',
+            requestId: 'r-replicate',
+            operation: { kind: 'replicate' },
+        });
+        expect(answered).toMatchObject({ kind: 'error', code: 'unsupported' });
+    });
+
+    it('attaches each replica with replicaOf and serves it with its own handlers', async (): Promise<void> => {
+        const replicas: FakeReplicas = new FakeReplicas();
+        const { host, gateway } = await source(replicas);
+        expect(gateway.attachments[0]?.params).toMatchObject({
+            replication: 'filesystem-v1',
+            replicaOf: 'attached:elsewhere',
+        });
+        const [first, second]: readonly JsonValue[] = await Promise.all([
+            gateway.ask({
+                environmentId: host.id,
+                requestId: 'r-one',
+                operation: { kind: 'replicate', label: 'builder-1 claude' },
+            }),
+            gateway.ask({
+                environmentId: host.id,
+                requestId: 'r-two',
+                operation: { kind: 'replicate' },
+            }),
+        ]);
+        expect(replicas.made.sort()).toEqual(['copy-1 builder-1 claude', 'copy-2']);
+        expect(first).toMatchObject({
+            kind: 'replica',
+            processes: 'not-carried',
+            environment: { replicaOf: host.id, root: '/work' },
+        });
+        expect(
+            gateway.attachments
+                .slice(1)
+                .map((request: Request): JsonValue | undefined => request.params['replicaOf']),
+        ).toEqual([host.id, host.id]);
+        expect(gateway.attachments[1]?.params).not.toHaveProperty('replication');
+        expect(host.replicaCount).toBe(2);
+        const replicaId: string = replicaIdOf(second);
+        await gateway.ask({
+            environmentId: replicaId,
+            requestId: 'r-in-replica',
+            operation: { kind: 'exec', command: 'make', cwd: '/work' },
+        });
+        const replicaLogs: readonly string[] = [...replicas.logs.values()].flat();
+        expect(replicaLogs).toEqual(['exec make']);
+        await host.detach();
+    });
+
+    it('promotes a held replica and refuses one it does not hold', async (): Promise<void> => {
+        const replicas: FakeReplicas = new FakeReplicas();
+        const { host, gateway } = await source(replicas);
+        const made: JsonValue = await gateway.ask({
+            environmentId: host.id,
+            requestId: 'r-make',
+            operation: { kind: 'replicate' },
+        });
+        const replicaId: string = replicaIdOf(made);
+        await expect(
+            gateway.ask({
+                environmentId: host.id,
+                requestId: 'r-promote',
+                operation: { kind: 'promote', replicaId },
+            }),
+        ).resolves.toEqual({
+            kind: 'promoted',
+            processes: 'not-carried',
+            written: 2,
+            deleted: 1,
+            bytes: 10,
+        });
+        expect(replicas.promoted).toEqual(['copy-1']);
+        await expect(
+            gateway.ask({
+                environmentId: host.id,
+                requestId: 'r-promote-unknown',
+                operation: { kind: 'promote', replicaId: 'attached:unknown' },
+            }),
+        ).resolves.toMatchObject({ kind: 'error', code: 'not-found' });
+        replicas.promoteFailure = new AttachedEnvironmentFailure('failed', 'rollback failed', {
+            partial: true,
+        });
+        await expect(
+            gateway.ask({
+                environmentId: host.id,
+                requestId: 'r-promote-partial',
+                operation: { kind: 'promote', replicaId },
+            }),
+        ).resolves.toEqual({
+            kind: 'error',
+            code: 'failed',
+            message: 'rollback failed',
+            partial: true,
+        });
+        replicas.promoteFailure = new AttachedEnvironmentFailure('failed', 'no space');
+        await expect(
+            gateway.ask({
+                environmentId: host.id,
+                requestId: 'r-promote-clean',
+                operation: { kind: 'promote', replicaId },
+            }),
+        ).resolves.toEqual({ kind: 'error', code: 'failed', message: 'no space' });
+        await host.detach();
+    });
+
+    it('discards once, detaching the replica, and answers done for gone replicas', async (): Promise<void> => {
+        const replicas: FakeReplicas = new FakeReplicas();
+        const { host, gateway } = await source(replicas);
+        const made: JsonValue = await gateway.ask({
+            environmentId: host.id,
+            requestId: 'r-make',
+            operation: { kind: 'replicate' },
+        });
+        const replicaId: string = replicaIdOf(made);
+        for (const requestId of ['r-discard', 'r-discard-again']) {
+            await expect(
+                gateway.ask({
+                    environmentId: host.id,
+                    requestId,
+                    operation: { kind: 'discard', replicaId },
+                }),
+            ).resolves.toEqual({ kind: 'done' });
+        }
+        expect(replicas.discarded).toEqual(['copy-1']);
+        expect(gateway.detached).toEqual([replicaId]);
+        expect(host.replicaCount).toBe(0);
+        await host.detach();
+        expect(replicas.discarded).toEqual(['copy-1']);
+    });
+
+    it('answers refusals with their typed codes', async (): Promise<void> => {
+        const replicas: FakeReplicas = new FakeReplicas();
+        const { host, gateway } = await source(replicas);
+        for (const code of ['unsupported', 'unavailable'] as const) {
+            replicas.refusal = new AttachedEnvironmentFailure(code, `cannot: ${code}`);
+            await expect(
+                gateway.ask({
+                    environmentId: host.id,
+                    requestId: `r-${code}`,
+                    operation: { kind: 'replicate' },
+                }),
+            ).resolves.toEqual({ kind: 'error', code, message: `cannot: ${code}` });
+        }
+        expect(host.replicaCount).toBe(0);
+        await host.detach();
+    });
+
+    it('discards a replica whose answer the gateway did not accept', async (): Promise<void> => {
+        const replicas: FakeReplicas = new FakeReplicas();
+        const { host, gateway } = await source(replicas);
+        gateway.accept = false;
+        const late: JsonValue = await gateway.ask({
+            environmentId: host.id,
+            requestId: 'r-cancelled',
+            operation: { kind: 'replicate' },
+        });
+        await expect.poll((): readonly string[] => replicas.discarded).toEqual(['copy-1']);
+        expect(gateway.detached).toEqual([replicaIdOf(late)]);
+        expect(host.replicaCount).toBe(0);
+        await host.detach();
+    });
+
+    it('discards every replica when the source detaches', async (): Promise<void> => {
+        const replicas: FakeReplicas = new FakeReplicas();
+        const { host, gateway } = await source(replicas);
+        const made: string[] = [];
+        for (const requestId of ['r-1', 'r-2', 'r-3']) {
+            made.push(
+                replicaIdOf(
+                    await gateway.ask({
+                        environmentId: host.id,
+                        requestId,
+                        operation: { kind: 'replicate' },
+                    }),
+                ),
+            );
+        }
+        await host.detach();
+        expect(replicas.discarded.sort()).toEqual(['copy-1', 'copy-2', 'copy-3']);
+        expect(gateway.detached.sort()).toEqual([host.id, ...made].sort());
+        expect(host.replicaCount).toBe(0);
     });
 });
 

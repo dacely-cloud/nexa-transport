@@ -53,9 +53,12 @@ export class AttachedEnvironmentResults {
                     kind: 'error',
                     code: result.code,
                     message: result.message.slice(0, 4000),
+                    ...(result.partial === true ? { partial: true } : {}),
                 };
             case 'done':
             case 'stat':
+            case 'replica':
+            case 'promoted':
                 return result;
         }
     }

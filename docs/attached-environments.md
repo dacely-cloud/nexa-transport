@@ -68,7 +68,8 @@ program and `argv` holds its arguments, without the program name. `timeoutMs`, w
 yours to enforce: report `timedOut: true` and a null `exitCode`.
 
 Throw `AttachedEnvironmentFailure` to answer with an error code: `not-found` for a missing path or
-program, `denied` for a refusal, `failed` for anything else. Any other thrown error is answered as
+program, `denied` for a refusal, `unsupported` or `unavailable` for an operation the environment
+can never or cannot now perform, `failed` for anything else. Any other thrown error is answered as
 `failed` with its message.
 
 ```ts
@@ -101,6 +102,47 @@ const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
     { onError: (error: Error): void => console.error(error.message) },
 );
 ```
+
+## Offer replicas
+
+Maestro can run several builders side by side, each in its own copy of the environment, and move
+the winner's files back. Give the host a replica provider and it offers that when the gateway
+advertises `attachedReplicas` (check `AttachedEnvironmentHost.replicasSupported(client)`); on
+other gateways the provider is never used. The contract is in nexa-protocol's
+`docs/attached-environment-replicas.md`.
+
+```ts
+import {
+    AttachedEnvironmentHost,
+    type AttachedEnvironmentHandlers,
+    type AttachedEnvironmentReplicaProvider,
+} from 'nexa-transport/environments';
+
+declare const sandbox: AttachedEnvironmentHandlers;
+declare const containers: AttachedEnvironmentReplicaProvider<string>;
+const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+    client,
+    { name: 'Build container', platform: 'linux', root: '/src' },
+    sandbox,
+    { replicas: containers },
+);
+```
+
+| Provider method        | Does                                                                             |
+| ---------------------- | -------------------------------------------------------------------------------- |
+| `replicate(operation)` | Copies the environment as it is now; returns its definition, handlers and handle |
+| `promote(replica, op)` | Carries the replica's created, changed and removed files into the source         |
+| `discard(replica)`     | Destroys the copy; the host has already detached it                              |
+
+The host attaches each copy on the same connection with `replicaOf` set to the source, serves it
+with the handlers `replicate` returned (a copy that returns its own `replicas` provider can be
+replicated too), and answers Nexa with the attached view. It discards a copy when Nexa asks, when
+Nexa did not accept the replicate answer (the request was cancelled), when the source is detached
+and after a reconnect, so no copy outlives its use. `host.replicaCount` counts the copies held.
+
+Refuse with `AttachedEnvironmentFailure`: `unsupported` when the environment can never be copied,
+`unavailable` when it cannot be now. A failed `promote` must leave the source unchanged; when it
+could not be restored, throw `new AttachedEnvironmentFailure('failed', message, { partial: true })`.
 
 ## Limits and lifetime
 

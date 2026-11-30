@@ -5,86 +5,48 @@ import { Method } from 'nexa-protocol/gateway/Method.js';
 import type {
     AttachEnvironmentParams,
     AttachedEnvironment,
-    AttachedEnvironmentDoneResult,
     AttachedEnvironmentErrorResult,
     AttachedEnvironmentExec,
     AttachedEnvironmentExecResult,
-    AttachedEnvironmentList,
-    AttachedEnvironmentListResult,
     AttachedEnvironmentOperation,
-    AttachedEnvironmentRead,
-    AttachedEnvironmentReadResult,
-    AttachedEnvironmentRemove,
+    AttachedEnvironmentReplication,
     AttachedEnvironmentRequestData,
+    AttachedEnvironmentRespondResult,
     AttachedEnvironmentResult,
-    AttachedEnvironmentStat,
-    AttachedEnvironmentStatResult,
-    AttachedEnvironmentWrite,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 import type { NexaClient } from '../networking/NexaClient.js';
 import { TransportError, TransportErrorCode } from '../networking/TransportError.js';
 import { EventName } from '../protocol/Events.js';
 import { AttachedEnvironmentFailure } from './AttachedEnvironmentFailure.js';
+import type {
+    AttachedEnvironmentHandlers,
+    AttachedEnvironmentRequestContext,
+} from './AttachedEnvironmentHandlers.js';
+import {
+    AttachedEnvironmentReplicas,
+    type AttachedEnvironmentReplicaAttachment,
+    type AttachedEnvironmentReplicaProvider,
+    type AttachedEnvironmentReplicaService,
+} from './AttachedEnvironmentReplicas.js';
 import { AttachedEnvironmentResults } from './AttachedEnvironmentResults.js';
 
 export { AttachedEnvironmentFailure } from './AttachedEnvironmentFailure.js';
-
-/** What a handler knows about the request it serves. */
-export interface AttachedEnvironmentRequestContext {
-    /** Aborted when the environment is detached, the host closes or the connection is lost. */
-    readonly signal: AbortSignal;
-    /** The environment the request is for. */
-    readonly environment: AttachedEnvironment;
-    /** The request id Nexa assigned. */
-    readonly requestId: string;
-}
+export type { AttachedEnvironmentFailureOptions } from './AttachedEnvironmentFailure.js';
+export type {
+    AttachedEnvironmentHandlers,
+    AttachedEnvironmentRequestContext,
+} from './AttachedEnvironmentHandlers.js';
+export type {
+    AttachedEnvironmentReplicaProvider,
+    AttachedEnvironmentReplicaSource,
+} from './AttachedEnvironmentReplicas.js';
 
 /**
- * Runs the six operations Nexa asks an attached environment for.
+ * How an attached environment is served.
  *
- * @remarks
- * Paths are absolute paths in the environment's own syntax. An `exec` without `argv` is a command
- * line for the platform shell; with `argv`, `command` is the program and `argv` its arguments.
- * Throw {@link AttachedEnvironmentFailure} to answer with an error code; any other error is
- * answered as `failed`. Each handler decides what it is willing to run: Nexa never widens it.
- * A handler that opts in to scoped execution must enforce the requested deadline and only confirm
- * cleanup after joining the exact command's entire owned process tree.
+ * @typeParam R - The replica provider's handle for one replica.
  */
-export interface AttachedEnvironmentHandlers {
-    /** Runs a command to completion and returns its exit status and output. */
-    exec(
-        operation: AttachedEnvironmentExec,
-        context: AttachedEnvironmentRequestContext,
-    ): Promise<AttachedEnvironmentExecResult>;
-    /** Reads a whole file. */
-    read(
-        operation: AttachedEnvironmentRead,
-        context: AttachedEnvironmentRequestContext,
-    ): Promise<AttachedEnvironmentReadResult>;
-    /** Writes a whole file. */
-    write(
-        operation: AttachedEnvironmentWrite,
-        context: AttachedEnvironmentRequestContext,
-    ): Promise<AttachedEnvironmentDoneResult>;
-    /** Lists a directory. */
-    list(
-        operation: AttachedEnvironmentList,
-        context: AttachedEnvironmentRequestContext,
-    ): Promise<AttachedEnvironmentListResult>;
-    /** Describes one path. */
-    stat(
-        operation: AttachedEnvironmentStat,
-        context: AttachedEnvironmentRequestContext,
-    ): Promise<AttachedEnvironmentStatResult>;
-    /** Removes a path; directories only with `recursive`. */
-    remove(
-        operation: AttachedEnvironmentRemove,
-        context: AttachedEnvironmentRequestContext,
-    ): Promise<AttachedEnvironmentDoneResult>;
-}
-
-/** How an attached environment is served. */
-export interface AttachedEnvironmentHostOptions {
+export interface AttachedEnvironmentHostOptions<R = never> {
     /** Attach again after the client reconnects, under a new id. Default true. */
     readonly reattach?: boolean;
     /** Receives failures to answer a request or to attach again. */
@@ -94,6 +56,12 @@ export interface AttachedEnvironmentHostOptions {
      * lower when the client was connected with a smaller `maxMessageBytes`.
      */
     readonly maximumFrameBytes?: number;
+    /**
+     * Makes replicas of the environment. When the gateway advertises `attachedReplicas`, the
+     * environment is attached with the provider's `replication` and Nexa may ask for replicas;
+     * otherwise the provider is never used. A `replication` in the definition itself is ignored.
+     */
+    readonly replicas?: AttachedEnvironmentReplicaProvider<R>;
 }
 
 /** Receives one validated request for an environment this client attached. */
@@ -168,6 +136,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     readonly #running: Set<Promise<void>> = new Set();
     #environment: AttachedEnvironment;
     #verification: AttachEnvironmentParams['verification'];
+    #replicas: AttachedEnvironmentReplicaService | null = null;
     #generation: AbortController = new AbortController();
     #unsubscribeReconnect: (() => void) | null = null;
 
@@ -175,7 +144,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         client: NexaClient,
         definition: AttachEnvironmentParams,
         handlers: AttachedEnvironmentHandlers,
-        options: AttachedEnvironmentHostOptions,
+        options: AttachedEnvironmentHostOptions<never>,
         environment: AttachedEnvironment,
         verification: AttachEnvironmentParams['verification'],
     ) {
@@ -200,16 +169,24 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         );
     }
 
+    /** Whether the client's gateway lets attached environments offer replicas. */
+    public static replicasSupported(client: NexaClient): boolean {
+        return (
+            AttachedEnvironmentHost.supported(client) &&
+            client.hello.features.attachedReplicas === true
+        );
+    }
+
     /**
      * Attaches an environment and starts answering its requests.
      *
      * @throws {TransportError} When the gateway does not serve attached environments.
      */
-    public static async attach(
+    public static async attach<R = never>(
         client: NexaClient,
         definition: AttachEnvironmentParams,
         handlers: AttachedEnvironmentHandlers,
-        options: AttachedEnvironmentHostOptions = {},
+        options: AttachedEnvironmentHostOptions<R> = {},
     ): Promise<AttachedEnvironmentHost> {
         if (!AttachedEnvironmentHost.supported(client)) {
             throw new TransportError(
@@ -217,9 +194,15 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 'Attached environments require an updated Nexa gateway',
             );
         }
+        const { replicas: provider, ...serving } = options;
+        const replication: AttachedEnvironmentReplication | undefined =
+            provider !== undefined && AttachedEnvironmentHost.replicasSupported(client)
+                ? provider.replication
+                : undefined;
         const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
             client,
             definition,
+            replication,
         );
         const environment: AttachedEnvironment = await client.call(
             Method.EnvironmentsAttach,
@@ -229,10 +212,26 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             client,
             definition,
             handlers,
-            options,
+            serving,
             environment,
             params.verification,
         );
+        if (provider !== undefined && replication !== undefined) {
+            host.#replicas = new AttachedEnvironmentReplicas<R>(
+                provider,
+                (made, served, nested): Promise<AttachedEnvironmentReplicaAttachment> =>
+                    AttachedEnvironmentHost.attach<R>(
+                        client,
+                        { ...made, replicaOf: host.id },
+                        served,
+                        {
+                            ...serving,
+                            reattach: false,
+                            ...(nested === undefined ? {} : { replicas: nested }),
+                        },
+                    ),
+            );
+        }
         host.#listen();
         if (options.reattach !== false) {
             host.#unsubscribeReconnect = client.onReconnect((): void => {
@@ -242,18 +241,30 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return host;
     }
 
+    /**
+     * The attach request: scoped execution only when negotiated, replication only from a provider
+     * and `replicaOf` only when the gateway serves replicas.
+     */
     static #attachParams(
         client: NexaClient,
         definition: AttachEnvironmentParams,
+        replication: AttachedEnvironmentReplication | undefined,
     ): AttachEnvironmentParams {
-        if (
-            client.hello.features.attachedScopedExec === true ||
-            definition.verification === undefined
-        ) {
-            return definition;
-        }
-        const { verification: _verification, ...legacy } = definition;
-        return legacy;
+        const {
+            verification,
+            replication: _declared,
+            replicaOf,
+            ...base
+        }: AttachEnvironmentParams = definition;
+        const replicas: boolean = client.hello.features.attachedReplicas === true;
+        return {
+            ...base,
+            ...(verification !== undefined && client.hello.features.attachedScopedExec === true
+                ? { verification }
+                : {}),
+            ...(replication === undefined ? {} : { replication }),
+            ...(replicas && replicaOf !== undefined ? { replicaOf } : {}),
+        };
     }
 
     /** The environment as currently attached. */
@@ -269,6 +280,11 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     /** Requests being served right now. */
     public get active(): number {
         return this.#running.size;
+    }
+
+    /** Replicas of this environment that are attached and not yet discarded. */
+    public get replicaCount(): number {
+        return this.#replicas?.size ?? 0;
     }
 
     /** Observes each new attachment after a reconnect. Returns an unsubscribe function. */
@@ -295,6 +311,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             }
         } finally {
             await Promise.allSettled([...this.#running]);
+            await this.#discardReplicas();
         }
     }
 
@@ -324,10 +341,14 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         AttachedEnvironmentDispatch.of(this.#client).remove(this.#environment.id);
         this.#generation.abort();
         this.#generation = new AbortController();
+        await this.#discardReplicas();
         try {
             const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
                 this.#client,
                 this.#definition,
+                this.#replicas !== null && AttachedEnvironmentHost.replicasSupported(this.#client)
+                    ? this.#replicas.replication
+                    : undefined,
             );
             this.#environment = await this.#client.call(Method.EnvironmentsAttach, params);
             this.#verification = params.verification;
@@ -366,15 +387,39 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         }
         const budget: number =
             this.#options.maximumFrameBytes ?? this.#client.hello.policy.maxPayloadBytes;
+        let accepted: boolean = false;
         try {
-            await this.#client.call(Method.EnvironmentsRespond, {
-                requestId: data.requestId,
-                result: AttachedEnvironmentResults.fit(result, budget),
-            });
+            const answer: AttachedEnvironmentRespondResult = await this.#client.call(
+                Method.EnvironmentsRespond,
+                {
+                    requestId: data.requestId,
+                    result: AttachedEnvironmentResults.fit(result, budget),
+                },
+            );
+            accepted = answer.accepted;
         } catch (error: unknown) {
             if (!signal.aborted) {
                 this.#report(error);
             }
+        }
+        if (!accepted && result.kind === 'replica') {
+            await this.#discardUnclaimed(result.environment.id);
+        }
+    }
+
+    /** Discards a replica whose answer Nexa did not take, so it never outlives its request. */
+    async #discardUnclaimed(replicaId: string): Promise<void> {
+        try {
+            await this.#replicas?.discard({ kind: 'discard', replicaId });
+        } catch (error: unknown) {
+            this.#report(error);
+        }
+    }
+
+    /** Discards every replica, reporting what could not be destroyed. */
+    async #discardReplicas(): Promise<void> {
+        for (const failure of (await this.#replicas?.discardAll()) ?? []) {
+            this.#report(failure);
         }
     }
 
@@ -395,7 +440,24 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 return this.#handlers.stat(operation, context);
             case 'remove':
                 return this.#handlers.remove(operation, context);
+            case 'replicate':
+                return this.#replicaService().replicate(operation, context);
+            case 'promote':
+                return this.#replicaService().promote(operation, context);
+            case 'discard':
+                return this.#replicaService().discard(operation);
         }
+    }
+
+    /** The replica service, which exists only when this environment declared replication. */
+    #replicaService(): AttachedEnvironmentReplicaService {
+        if (this.#replicas === null) {
+            throw new AttachedEnvironmentFailure(
+                'unsupported',
+                'This attached environment cannot be replicated',
+            );
+        }
+        return this.#replicas;
     }
 
     async #exec(
@@ -425,7 +487,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
 
     static #error(error: unknown): AttachedEnvironmentErrorResult {
         return error instanceof AttachedEnvironmentFailure
-            ? { kind: 'error', code: error.code, message: error.message }
+            ? {
+                  kind: 'error',
+                  code: error.code,
+                  message: error.message,
+                  ...(error.partial ? { partial: true } : {}),
+              }
             : {
                   kind: 'error',
                   code: 'failed',
