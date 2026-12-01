@@ -24,6 +24,9 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     #unreconnect: (() => void) | undefined;
     /** Set once the connection was restored after the stream started; its server run id changed. */
     #reconnected: boolean = false;
+    readonly #resumable: boolean;
+    /** The conversation this stream subscribed to so a resumed run reaches it, until it ends. */
+    #following: string | undefined;
     #timer: ReturnType<typeof setTimeout> | undefined;
     #signal: AbortSignal | undefined;
     readonly #abort: () => void;
@@ -63,6 +66,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             );
         }
         this.#client = client;
+        this.#resumable = options.resumable === true;
         this.#signal = options.signal;
         this.streamId = params.streamId ?? crypto.randomUUID();
         this.#measure = new JsonSerializedBytes(bytes);
@@ -169,6 +173,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                         'Stream acknowledgement mismatch',
                     ),
                 );
+                return;
+            }
+            if (this.#resumable && accepted.sessionKey !== undefined && client !== undefined) {
+                await this.#follow(client, accepted.sessionKey);
             }
         } catch (error: unknown) {
             this.#end(asError(error));
@@ -177,6 +185,28 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             }
         }
     }
+    /**
+     * Subscribes to the turn's conversation, so a run another gateway process continues (which
+     * may send it through another connection of the same account) still reaches this stream; the
+     * client restores the subscription after a reconnect. The originating connection gets no
+     * mirrored copy of its own turn, so nothing arrives twice.
+     */
+    async #follow(client: ClientConnection, sessionId: string): Promise<void> {
+        if (!client.hello.features.methods.includes(Method.SessionsSubscribe)) {
+            return;
+        }
+        try {
+            await client.call(Method.SessionsSubscribe, { sessionId });
+            if (this.#ended) {
+                await client.call(Method.SessionsUnsubscribe, { sessionId });
+                return;
+            }
+            this.#following = sessionId;
+        } catch {
+            /** Without the subscription the stream still receives a run that continues on this connection. */
+        }
+    }
+
     async #observeResult(): Promise<void> {
         try {
             await this.result;
@@ -275,6 +305,14 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             return;
         }
         this.#ended = true;
+        const following: string | undefined = this.#following;
+        const client: ClientConnection | undefined = this.#client;
+        this.#following = undefined;
+        if (following !== undefined && client?.connected === true) {
+            void client
+                .call(Method.SessionsUnsubscribe, { sessionId: following })
+                .catch((): void => undefined);
+        }
         this.#releaseSlot?.();
         this.#releaseSlot = undefined;
         this.#unlisten?.();

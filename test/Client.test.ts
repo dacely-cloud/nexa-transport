@@ -968,3 +968,68 @@ it('steers the server run without starting another stream and rejects completed 
     await turn.cancel();
     expect(await turn.steer('Late')).toBe(false);
 });
+
+it('follows a resumable turn’s conversation, so a run continued through another connection still reaches it', async () => {
+    const connected = await connect();
+    if (gateway === undefined) {
+        throw new Error('No peer');
+    }
+    let sendFrame: (frame: string) => void = (): void => undefined;
+    gateway.handler = (socket: WebSocket, request: Request): void => {
+        sendFrame = (frame: string): void => {
+            socket.send(frame);
+        };
+        socket.send(
+            JSON.stringify({
+                id: request.id,
+                ok: true,
+                result:
+                    request.method === 'agent.stream'
+                        ? {
+                              streamId: request.params['streamId'],
+                              runId: 'first-run',
+                              sessionKey: 'test::kept',
+                          }
+                        : { ok: true },
+            }),
+        );
+    };
+    const turn = connected.stream({ message: 'Start' }, { resumable: true });
+    await turn.accepted;
+    await vi.waitFor((): void => {
+        expect(gateway?.requests.map((request: Request) => request.method)).toContain(
+            'sessions.subscribe',
+        );
+    });
+    expect(
+        gateway.requests.find((request: Request) => request.method === 'sessions.subscribe')
+            ?.params,
+    ).toEqual({ sessionId: 'test::kept' });
+    sendFrame(
+        JSON.stringify({
+            event: 'turn.end',
+            seq: 50,
+            data: {
+                streamId: turn.streamId,
+                sessionId: 'test::kept',
+                ok: true,
+                result: {
+                    turnId: 't',
+                    text: 'continued elsewhere',
+                    reasoning: '',
+                    finishReason: 'stop',
+                    usage: { inputTokens: 1, outputTokens: 1 },
+                    iterations: 1,
+                    conversationId: null,
+                    sessionKey: 'test::kept',
+                },
+            },
+        }),
+    );
+    expect((await turn.result).text).toBe('continued elsewhere');
+    await vi.waitFor((): void => {
+        expect(gateway?.requests.map((request: Request) => request.method)).toContain(
+            'sessions.unsubscribe',
+        );
+    });
+});
