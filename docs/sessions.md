@@ -121,7 +121,10 @@ to every page. The history returned to clients retains public tool activity and
 errors while keeping unfinished arguments in the execution pipeline.
 
 `readHistory` returns journal records only. `readHistorySnapshot` also returns
-the complete decimal-string byte boundary for incremental catch-up:
+the complete decimal-string byte boundary for incremental catch-up, and the saved
+lines it withheld because they failed validation (`unreadable`, `unreadableCount`).
+A withheld line's content is never returned; show that part of the conversation
+is missing rather than failing the whole read:
 
 ```ts
 import type { SavedHistorySnapshot } from 'nexa-transport';
