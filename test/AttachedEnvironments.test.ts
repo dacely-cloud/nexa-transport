@@ -866,3 +866,108 @@ describe('NodeDirectoryEnvironment', (): void => {
         ).rejects.toMatchObject({ code: 'not-found' });
     });
 });
+
+describe('AttachedEnvironmentHost under a key', (): void => {
+    it('keeps its id across a reconnect, keeps serving, and answers a request sent again once, without running it twice', async (): Promise<void> => {
+        const gateway: EnvironmentGateway = new EnvironmentGateway();
+        peer = gateway;
+        const greeting = {
+            ...hello,
+            features: {
+                ...hello.features,
+                attachedEnvironments: true,
+                attachedEnvironmentKeys: true,
+            },
+        } as const;
+        const keyed: TestGateway = new TestGateway(greeting);
+        await gateway.gateway.close();
+        Object.defineProperty(gateway, 'gateway', { value: keyed });
+        let attaches: number = 0;
+        let drop: WebSocket | undefined;
+        keyed.handler = (socket: WebSocket, request: Request): void => {
+            if (request.method === 'environments.attach') {
+                attaches += 1;
+                expect(request.params['key']).toBe('trial-7');
+                drop = socket;
+                socket.send(
+                    JSON.stringify({
+                        id: request.id,
+                        ok: true,
+                        result: {
+                            id: 'attached:kept',
+                            name: 'Task',
+                            platform: 'linux',
+                            root: '/app',
+                        },
+                    }),
+                );
+                return;
+            }
+            if (request.method === 'environments.respond') {
+                gateway.answers.push(request);
+            }
+            socket.send(JSON.stringify({ id: request.id, ok: true, result: { accepted: true } }));
+        };
+        client = await NexaClient.connect({ url: await keyed.url() });
+        const ran: string[] = [];
+        let release: () => void = (): void => undefined;
+        const held: Promise<void> = new Promise((resolve): void => {
+            release = resolve;
+        });
+        const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            client,
+            { name: 'Task', platform: 'linux', root: '/app' },
+            {
+                ...handlers(ran),
+                exec: async (operation): Promise<AttachedEnvironmentExecResult> => {
+                    ran.push(`exec ${operation.command}`);
+                    await held;
+                    return {
+                        kind: 'exec',
+                        exitCode: 0,
+                        signal: null,
+                        timedOut: false,
+                        stdout: 'built',
+                        stderr: '',
+                    };
+                },
+            },
+            { key: 'trial-7' },
+        );
+        let seq: number = 1000;
+        const request = (requestId: string, command: string): string =>
+            JSON.stringify({
+                event: 'environment.request',
+                seq: (seq += 1),
+                data: {
+                    environmentId: 'attached:kept',
+                    requestId,
+                    operation: { kind: 'exec', command, cwd: '/app' },
+                },
+            });
+        drop?.send(request('build-1', 'make'));
+        await expect.poll((): readonly string[] => ran).toEqual(['exec make']);
+        const restored: Promise<void> = new Promise((resolve): void => {
+            client?.onReconnect(resolve);
+        });
+        drop?.close(1001, 'gateway restarting');
+        await restored;
+        await expect.poll((): number => attaches).toBe(2);
+        expect(host.id).toBe('attached:kept');
+        drop?.send(request('build-1', 'make'));
+        release();
+        await expect.poll((): number => gateway.answers.length).toBeGreaterThan(0);
+        await new Promise<void>((resolve: () => void): void => {
+            setTimeout(resolve, 200);
+        });
+        const answered: number = gateway.answers.length;
+        drop?.send(request('build-1', 'make'));
+        await expect.poll((): number => gateway.answers.length).toBe(answered + 1);
+        expect(ran).toEqual(['exec make']);
+        expect(
+            new Set(gateway.answers.map((answer: Request): string => JSON.stringify(answer.params)))
+                .size,
+        ).toBe(1);
+        await host.detach();
+    });
+});

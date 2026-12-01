@@ -30,6 +30,10 @@ export interface ClientConnection {
     onEvent(listener: (event: GatewayEvent) => void): () => void;
     /** Observe termination without taking ownership of reconnection or socket disposal. */
     onClose(listener: (error: Error) => void): () => void;
+    /** Whether a lost connection is waiting for or performing another handshake. */
+    readonly reconnecting: boolean;
+    /** Observe a restored connection without taking ownership of it. */
+    onReconnect(listener: () => void): () => void;
     /** Borrow validated attachment delivery for a bounded history read. */
     onAttachment(listener: (file: ReceivedAttachment) => void): () => void;
     /** Borrow attachment progress without retaining its binary payload. */

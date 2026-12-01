@@ -47,8 +47,19 @@ export type {
  * @typeParam R - The replica provider's handle for one replica.
  */
 export interface AttachedEnvironmentHostOptions<R = never> {
-    /** Attach again after the client reconnects, under a new id. Default true. */
+    /**
+     * Attach again after the client reconnects. Default true. Under a {@link key} the environment
+     * keeps its id; without one it gets a new id.
+     */
     readonly reattach?: boolean;
+    /**
+     * A stable key for the environment, unique to it among the principal's environments (a trial
+     * or sandbox id). When the gateway serves keys, the environment keeps its id across reconnects,
+     * gateway restarts and replicas, the turns that use it keep running while the client
+     * reconnects, and requests Nexa sends again after a reconnect are answered once: a request
+     * still running is answered when it finishes, one already answered gets the same answer again.
+     */
+    readonly key?: string;
     /** Receives failures to answer a request or to attach again. */
     readonly onError?: (error: Error) => void;
     /**
@@ -127,6 +138,8 @@ class AttachedEnvironmentDispatch {
  * ```
  */
 export class AttachedEnvironmentHost implements AsyncDisposable {
+    /** Answers kept for requests Nexa may send again after a reconnect. */
+    static readonly #keptAnswers: number = 64;
     readonly #client: NexaClient;
     readonly #definition: AttachEnvironmentParams;
     readonly #handlers: AttachedEnvironmentHandlers;
@@ -139,6 +152,10 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     #replicas: AttachedEnvironmentReplicaService | null = null;
     #generation: AbortController = new AbortController();
     #unsubscribeReconnect: (() => void) | null = null;
+    /** Requests being served, by request id, so one sent again is not run twice. */
+    readonly #serving: Set<string> = new Set();
+    /** The latest answers, by request id, for requests sent again after a reconnect. */
+    readonly #answers: Map<string, AttachedEnvironmentResult> = new Map();
 
     private constructor(
         client: NexaClient,
@@ -203,6 +220,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             client,
             definition,
             replication,
+            options.key,
         );
         const environment: AttachedEnvironment = await client.call(
             Method.EnvironmentsAttach,
@@ -249,16 +267,23 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         client: NexaClient,
         definition: AttachEnvironmentParams,
         replication: AttachedEnvironmentReplication | undefined,
+        key: string | undefined,
     ): AttachEnvironmentParams {
         const {
             verification,
             replication: _declared,
             replicaOf,
+            key: _key,
             ...base
         }: AttachEnvironmentParams = definition;
         const replicas: boolean = client.hello.features.attachedReplicas === true;
         return {
             ...base,
+            ...(key !== undefined &&
+            replicaOf === undefined &&
+            client.hello.features.attachedEnvironmentKeys === true
+                ? { key }
+                : {}),
             ...(verification !== undefined && client.hello.features.attachedScopedExec === true
                 ? { verification }
                 : {}),
@@ -272,7 +297,10 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return this.#environment;
     }
 
-    /** The id to name in a turn's `attachedEnvironments`; it changes when the client reconnects. */
+    /**
+     * The id to name in a turn's `attachedEnvironments`; it changes when the client reconnects,
+     * unless the environment was attached under a key the gateway serves.
+     */
     public get id(): string {
         return this.#environment.id;
     }
@@ -321,11 +349,21 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     }
 
     #listen(): void {
-        const generation: AbortController = this.#generation;
         AttachedEnvironmentDispatch.of(this.#client).add(
             this.#environment.id,
             (data: AttachedEnvironmentRequestData): void => {
-                const work: Promise<void> = this.#serve(data, generation.signal);
+                if (this.#serving.has(data.requestId)) {
+                    return;
+                }
+                const answered: AttachedEnvironmentResult | undefined = this.#answers.get(
+                    data.requestId,
+                );
+                const work: Promise<void> =
+                    answered === undefined
+                        ? this.#serve(data, this.#generation.signal)
+                        : this.#respond(data.requestId, answered, this.#generation.signal).then(
+                              (): void => undefined,
+                          );
                 this.#running.add(work);
                 void work.finally((): void => {
                     this.#running.delete(work);
@@ -338,9 +376,19 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         if (this.#lifetime.signal.aborted) {
             return;
         }
-        AttachedEnvironmentDispatch.of(this.#client).remove(this.#environment.id);
-        this.#generation.abort();
-        this.#generation = new AbortController();
+        const keyed: boolean =
+            this.#options.key !== undefined &&
+            this.#client.hello.features.attachedEnvironmentKeys === true;
+        const previous: string = this.#environment.id;
+        if (!keyed) {
+            // Without a key the gateway ended the environment with the connection: its requests
+            // can never be answered, so they stop.
+            AttachedEnvironmentDispatch.of(this.#client).remove(previous);
+            this.#generation.abort();
+            this.#generation = new AbortController();
+        }
+        // A keyed environment keeps listening under its id: the gateway sends the requests still
+        // waiting as soon as it attaches it again, before its answer to the attach arrives.
         await this.#discardReplicas();
         try {
             const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
@@ -349,6 +397,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 this.#replicas !== null && AttachedEnvironmentHost.replicasSupported(this.#client)
                     ? this.#replicas.replication
                     : undefined,
+                this.#options.key,
             );
             this.#environment = await this.#client.call(Method.EnvironmentsAttach, params);
             this.#verification = params.verification;
@@ -359,7 +408,10 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         if (this.#lifetime.signal.aborted) {
             return;
         }
-        this.#listen();
+        if (!keyed || this.#environment.id !== previous) {
+            AttachedEnvironmentDispatch.of(this.#client).remove(previous);
+            this.#listen();
+        }
         for (const listener of this.#attachListeners) {
             try {
                 listener(this.#environment);
@@ -377,33 +429,58 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             requestId: data.requestId,
         };
         let result: AttachedEnvironmentResult;
+        this.#serving.add(data.requestId);
         try {
             result = await this.#run(data.operation, context);
         } catch (error: unknown) {
             result = AttachedEnvironmentHost.#error(error);
+        } finally {
+            this.#serving.delete(data.requestId);
         }
         if (signal.aborted) {
             return;
         }
         const budget: number =
             this.#options.maximumFrameBytes ?? this.#client.hello.policy.maxPayloadBytes;
-        let accepted: boolean = false;
+        const fitted: AttachedEnvironmentResult = AttachedEnvironmentResults.fit(result, budget);
+        if (this.#options.key !== undefined && result.kind !== 'replica') {
+            this.#remember(data.requestId, fitted);
+        }
+        const accepted: boolean = await this.#respond(data.requestId, fitted, signal);
+        if (!accepted && result.kind === 'replica') {
+            await this.#discardUnclaimed(result.environment.id);
+        }
+    }
+
+    /** Sends one answer; false when Nexa did not take it or the connection was gone. */
+    async #respond(
+        requestId: string,
+        result: AttachedEnvironmentResult,
+        signal: AbortSignal,
+    ): Promise<boolean> {
         try {
             const answer: AttachedEnvironmentRespondResult = await this.#client.call(
                 Method.EnvironmentsRespond,
-                {
-                    requestId: data.requestId,
-                    result: AttachedEnvironmentResults.fit(result, budget),
-                },
+                { requestId, result },
             );
-            accepted = answer.accepted;
+            return answer.accepted;
         } catch (error: unknown) {
-            if (!signal.aborted) {
+            if (!signal.aborted && this.#client.connected) {
                 this.#report(error);
             }
+            return false;
         }
-        if (!accepted && result.kind === 'replica') {
-            await this.#discardUnclaimed(result.environment.id);
+    }
+
+    /** Keeps an answer for a request Nexa may send again after a reconnect; the latest 64 stay. */
+    #remember(requestId: string, result: AttachedEnvironmentResult): void {
+        this.#answers.set(requestId, result);
+        while (this.#answers.size > AttachedEnvironmentHost.#keptAnswers) {
+            const oldest: string | undefined = this.#answers.keys().next().value;
+            if (oldest === undefined) {
+                break;
+            }
+            this.#answers.delete(oldest);
         }
     }
 

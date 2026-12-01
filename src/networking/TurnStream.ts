@@ -21,6 +21,9 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     readonly #completion: PromiseWithResolvers<AskResult> = Promise.withResolvers<AskResult>();
     #unlisten: (() => void) | undefined;
     #unclose: (() => void) | undefined;
+    #unreconnect: (() => void) | undefined;
+    /** Set once the connection was restored after the stream started; its server run id changed. */
+    #reconnected: boolean = false;
     #timer: ReturnType<typeof setTimeout> | undefined;
     #signal: AbortSignal | undefined;
     readonly #abort: () => void;
@@ -75,8 +78,15 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 this.#receive(event);
             });
             this.#unclose = client.onClose((error: Error): void => {
-                this.#end(error);
+                if (options.resumable !== true || !client.reconnecting) {
+                    this.#end(error);
+                }
             });
+            if (options.resumable === true) {
+                this.#unreconnect = client.onReconnect((): void => {
+                    this.#reconnected = true;
+                });
+            }
             if (duration !== null) {
                 this.#timer = setTimeout((): void => {
                     void this.#cancel(
@@ -182,8 +192,17 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         this.#end(error);
         try {
             const accepted: StreamAccepted = await this.#accepted;
-            if (client?.connected === true) {
-                await client.call(Method.TasksCancel, { id: accepted.runId });
+            if (client?.connected !== true) {
+                return;
+            }
+            const runId: string | undefined = this.#reconnected
+                ? (await client.call(Method.TasksList, {})).find(
+                      (task: { readonly streamId: string; readonly runId: string }): boolean =>
+                          task.streamId === this.streamId,
+                  )?.runId
+                : accepted.runId;
+            if (runId !== undefined) {
+                await client.call(Method.TasksCancel, { id: runId });
             }
         } catch {
             /** A failed start or disconnected socket already has no locally owned run. */
@@ -260,8 +279,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         this.#releaseSlot = undefined;
         this.#unlisten?.();
         this.#unclose?.();
+        this.#unreconnect?.();
         this.#unlisten = undefined;
         this.#unclose = undefined;
+        this.#unreconnect = undefined;
         this.#client = undefined;
         clearTimeout(this.#timer);
         this.#timer = undefined;

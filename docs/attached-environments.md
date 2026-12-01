@@ -155,5 +155,13 @@ could not be restored, throw `new AttachedEnvironmentFailure('failed', message, 
 - After a reconnect the host attaches the environment again under a new id. Observe it with
   `host.onAttach(listener)` and use the new `host.id` in later turns; turns that named the old id
   fail their remaining operations. Pass `{ reattach: false }` to stop instead.
+- Pass `{ key }` (a value unique to the environment among the account's environments, such as a
+  trial or sandbox id) when the gateway advertises `attachedEnvironmentKeys`: the environment then
+  keeps its id across reconnects, gateway restarts and replicas, and the turns that use it keep
+  running while the client reconnects. Requests Nexa sends again after a reconnect are answered
+  once: one still running is answered when it finishes, one already answered gets the same answer
+  again (the last 64 answers are kept). Stream such a turn with `{ resumable: true }` so the
+  stream survives the reconnect and ends with the turn's own end event, even when a restarted or
+  another gateway process continues the run.
 - `host.detach()` (or `await using`) detaches the environment, aborts the handlers still running
   and waits for them.
