@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     AttachedEnvironmentCleanup,
+    AttachedEnvironmentPdfPageLimit,
     AttachedEnvironmentProcesses,
     AttachedEnvironmentReplication,
     AttachedEnvironmentVerification,
@@ -47,6 +48,7 @@ class EnvironmentGateway {
         scoped: boolean = false,
         replicas: boolean = false,
         pdfText: boolean = false,
+        pdfPage: boolean = false,
     ) {
         this.gateway = new TestGateway({
             ...hello,
@@ -56,6 +58,7 @@ class EnvironmentGateway {
                 ...(scoped ? { attachedScopedExec: true } : {}),
                 ...(replicas ? { attachedReplicas: true } : {}),
                 ...(pdfText ? { attachedPdfText: true } : {}),
+                ...(pdfPage ? { attachedPdfPage: true } : {}),
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -157,8 +160,9 @@ async function connect(
     scoped: boolean = false,
     replicas: boolean = false,
     pdfText: boolean = false,
+    pdfPage: boolean = false,
 ): Promise<NexaClient> {
-    peer = new EnvironmentGateway(scoped, replicas, pdfText);
+    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
@@ -393,6 +397,66 @@ describe('AttachedEnvironmentHost', (): void => {
             }
         },
     );
+
+    it.each([true, false])(
+        'only offers PDF page images after owner and gateway negotiation (%s)',
+        async (available: boolean): Promise<void> => {
+            const connected: NexaClient = await connect(true, false, false, available);
+            const calls: number[] = [];
+            const image: string = 'A'.repeat(64);
+            const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                {
+                    name: 'Visual documents',
+                    platform: 'linux',
+                    root: '/app',
+                    verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                    pdfPage: true,
+                },
+                {
+                    ...handlers(),
+                    pdfPage: (
+                        operation,
+                    ): Promise<Extract<AttachedEnvironmentResult, { kind: 'pdf-page' }>> => {
+                        calls.push(operation.page);
+                        return Promise.resolve({ kind: 'pdf-page', page: operation.page, image });
+                    },
+                },
+            );
+            try {
+                expect(peer?.attachments[0]?.params['pdfPage']).toBe(available ? true : undefined);
+                const result: JsonValue | undefined = await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'pdf-page',
+                    operation: { kind: 'pdf-page', path: '/app/neutral.pdf', page: 2 },
+                });
+                expect(result).toMatchObject(
+                    available
+                        ? { kind: 'pdf-page', page: 2, image }
+                        : { kind: 'error', code: 'unsupported' },
+                );
+                expect(calls).toEqual(available ? [2] : []);
+            } finally {
+                await host.detach();
+            }
+        },
+    );
+
+    it('refuses to truncate PNGs when the frame or protocol bound is exceeded', (): void => {
+        const lane: AttachedEnvironmentResult = {
+            kind: 'pdf-page',
+            page: 1,
+            image: 'A'.repeat(AttachedEnvironmentPdfPageLimit.Base64Chars),
+        };
+        expect(AttachedEnvironmentResults.fit(lane, 524_288)).toMatchObject({ kind: 'error' });
+        expect(AttachedEnvironmentResults.fit(lane, 1_048_576)).toBe(lane);
+        expect(environmentsRespondParams({ requestId: 'pdf-page', result: lane })).toBe(true);
+        const oversized = { ...lane, image: lane.image + 'AAAA' };
+        expect(AttachedEnvironmentResults.fit(oversized, 1_048_576)).toMatchObject({
+            kind: 'error',
+        });
+        expect(environmentsRespondParams({ requestId: 'pdf-page', result: oversized })).toBe(false);
+    });
 
     it('turns thrown failures into error answers', async (): Promise<void> => {
         const connected: NexaClient = await connect();

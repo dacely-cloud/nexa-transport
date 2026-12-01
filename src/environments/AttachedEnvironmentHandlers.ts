@@ -8,6 +8,8 @@ import type {
     AttachedEnvironmentExecResult,
     AttachedEnvironmentList,
     AttachedEnvironmentListResult,
+    AttachedEnvironmentPdfPage,
+    AttachedEnvironmentPdfPageResult,
     AttachedEnvironmentPdfText,
     AttachedEnvironmentPdfTextResult,
     AttachedEnvironmentRead,
@@ -55,6 +57,11 @@ export interface AttachedEnvironmentHandlers {
         operation: AttachedEnvironmentPdfText,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentPdfTextResult>;
+    /** Optional isolated rendering of one authorized physical PDF page. */
+    pdfPage?(
+        operation: AttachedEnvironmentPdfPage,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentPdfPageResult>;
     /** Writes a whole file. */
     write(
         operation: AttachedEnvironmentWrite,

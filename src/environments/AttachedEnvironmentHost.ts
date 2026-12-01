@@ -202,6 +202,15 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         );
     }
 
+    /** Whether the gateway permits a scoped owner to render PDF pages. */
+    public static pdfPageSupported(client: NexaClient): boolean {
+        return (
+            AttachedEnvironmentHost.supported(client) &&
+            client.hello.features.attachedScopedExec === true &&
+            client.hello.features.attachedPdfPage === true
+        );
+    }
+
     /**
      * Attaches an environment and starts answering its requests.
      *
@@ -220,10 +229,11 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             );
         }
         const { replicas: provider, ...serving } = options;
-        const { pdfText, ...base }: AttachEnvironmentParams = definition;
+        const { pdfText, pdfPage, ...base }: AttachEnvironmentParams = definition;
         const offered: AttachEnvironmentParams = {
             ...base,
             ...(pdfText === true && handlers.pdfText !== undefined ? { pdfText } : {}),
+            ...(pdfPage === true && handlers.pdfPage !== undefined ? { pdfPage } : {}),
         };
         const replication: AttachedEnvironmentReplication | undefined =
             provider !== undefined && AttachedEnvironmentHost.replicasSupported(client)
@@ -285,6 +295,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         const {
             verification,
             pdfText,
+            pdfPage,
             replication: _declared,
             replicaOf,
             key: _key,
@@ -306,6 +317,9 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             client.hello.features.attachedScopedExec === true &&
             client.hello.features.attachedPdfText === true
                 ? { pdfText }
+                : {}),
+            ...(pdfPage === true && verification !== undefined && this.pdfPageSupported(client)
+                ? { pdfPage }
                 : {}),
             ...(replication === undefined ? {} : { replication }),
             ...(replicas && replicaOf !== undefined ? { replicaOf } : {}),
@@ -542,6 +556,19 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                     );
                 }
                 return this.#handlers.pdfText(operation, context);
+            case 'pdf-page':
+                if (
+                    this.#definition.pdfPage !== true ||
+                    this.#verification === undefined ||
+                    this.#handlers.pdfPage === undefined ||
+                    this.#client.hello.features.attachedPdfPage !== true
+                ) {
+                    throw new AttachedEnvironmentFailure(
+                        'unsupported',
+                        'This environment does not offer PDF page rendering',
+                    );
+                }
+                return this.#handlers.pdfPage(operation, context);
             case 'write':
                 return this.#handlers.write(operation, context);
             case 'list':

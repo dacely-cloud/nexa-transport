@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-import type {
-    AttachedEnvironmentExecResult,
-    AttachedEnvironmentResult,
+import {
+    type AttachedEnvironmentExecResult,
+    AttachedEnvironmentPdfPageLimit,
+    type AttachedEnvironmentResult,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 
 /**
@@ -39,6 +40,13 @@ export class AttachedEnvironmentResults {
                     Math.min(budget, AttachedEnvironmentResults.maximumDataChars)
                     ? AttachedEnvironmentResults.#tooLarge(
                           `The file is ${String(Math.floor((result.data.length * 3) / 4))} bytes, more than one ${String(frameBytes)}-byte gateway frame can carry`,
+                      )
+                    : result;
+            case 'pdf-page':
+                return result.image.length >
+                    Math.min(budget - 64, AttachedEnvironmentPdfPageLimit.Base64Chars)
+                    ? AttachedEnvironmentResults.#tooLarge(
+                          'The PDF page image exceeds the attached gateway frame budget',
                       )
                     : result;
             case 'pdf-text':
