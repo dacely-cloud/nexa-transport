@@ -1,6 +1,10 @@
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { StreamOptions } from '../interface/StreamOptions.js';
-import type { AskResult, WireTurnEvent } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
+import type {
+    AskResult,
+    TurnEndData,
+    WireTurnEvent,
+} from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type { StreamAccepted, StreamParams } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import * as validators from 'nexa-protocol/schema/Validators.js';
 import { EventStream } from './EventStream.js';
@@ -12,6 +16,7 @@ import type { ClientConnection } from './ClientConnection.js';
 import type { GatewayEvent } from './ClientEvents.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 import { materializeError } from './ErrorStack.js';
+import { SessionTerminalReader } from './SessionTerminalReader.js';
 
 /** A turn's events, terminal result, and server-side cancellation handle. */
 export class TurnStream implements AsyncIterable<WireTurnEvent> {
@@ -25,8 +30,14 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     /** Set once the connection was restored after the stream started; its server run id changed. */
     #reconnected: boolean = false;
     readonly #resumable: boolean;
+    readonly #generatedStreamId: boolean;
+    readonly #requiresLiveInput: boolean;
+    #liveReceiptId: string | null | undefined;
+    #earlyTerminal: TurnEndData | undefined;
     /** The conversation this stream subscribed to so a resumed run reaches it, until it ends. */
     #following: string | undefined;
+    /** Only the current connection may reconcile skipped history. */
+    #recovery: AbortController | undefined;
     #timer: ReturnType<typeof setTimeout> | undefined;
     #signal: AbortSignal | undefined;
     readonly #abort: () => void;
@@ -35,7 +46,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     readonly #measure: JsonSerializedBytes;
     /** Client-chosen id, registered before any RPC can emit events. */
     public readonly streamId: string;
-    /** Settles when turn.end arrives, even if events have not yet been consumed. */
+    /** Settles on the live or recovered terminal receipt, independently of event consumption. */
     public readonly result: Promise<AskResult>;
     /** Starts a turn; use NexaClient.stream. */
     public constructor(
@@ -68,6 +79,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         this.#client = client;
         this.#resumable = options.resumable === true;
         this.#signal = options.signal;
+        this.#generatedStreamId = params.streamId === undefined;
+        this.#requiresLiveInput =
+            !this.#generatedStreamId &&
+            client.hello.features.methods.includes(Method.SessionsTurnReceipt);
         this.streamId = params.streamId ?? crypto.randomUUID();
         this.#measure = new JsonSerializedBytes(bytes);
         this.#events = new EventStream(limit, bytes, ClientResources.retainer(client));
@@ -82,6 +97,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 this.#receive(event);
             });
             this.#unclose = client.onClose((error: Error): void => {
+                this.#recovery?.abort();
                 if (options.resumable !== true || !client.reconnecting) {
                     this.#end(error);
                 }
@@ -89,6 +105,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             if (options.resumable === true) {
                 this.#unreconnect = client.onReconnect((): void => {
                     this.#reconnected = true;
+                    void this.#restore(client);
                 });
             }
             if (duration !== null) {
@@ -175,7 +192,21 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 );
                 return;
             }
-            if (this.#resumable && accepted.sessionKey !== undefined && client !== undefined) {
+            if (this.#requiresLiveInput) {
+                this.#liveReceiptId =
+                    accepted.inputId === undefined ? null : `end:${accepted.inputId}`;
+                const early: TurnEndData | undefined = this.#earlyTerminal;
+                this.#earlyTerminal = undefined;
+                if (early !== undefined) {
+                    this.#finishLive(early);
+                }
+            }
+            if (
+                !this.#ended &&
+                this.#resumable &&
+                accepted.sessionKey !== undefined &&
+                client !== undefined
+            ) {
                 await this.#follow(client, accepted.sessionKey);
             }
         } catch (error: unknown) {
@@ -191,12 +222,20 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
      * client restores the subscription after a reconnect. The originating connection gets no
      * mirrored copy of its own turn, so nothing arrives twice.
      */
-    async #follow(client: ClientConnection, sessionId: string): Promise<void> {
+    async #follow(
+        client: ClientConnection,
+        sessionId: string,
+        signal?: AbortSignal,
+    ): Promise<void> {
         if (!client.hello.features.methods.includes(Method.SessionsSubscribe)) {
             return;
         }
         try {
-            await client.call(Method.SessionsSubscribe, { sessionId });
+            await client.call(
+                Method.SessionsSubscribe,
+                { sessionId },
+                signal === undefined ? undefined : { signal },
+            );
             if (this.#ended) {
                 await client.call(Method.SessionsUnsubscribe, { sessionId });
                 return;
@@ -204,6 +243,60 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             this.#following = sessionId;
         } catch {
             /** Without the subscription the stream still receives a run that continues on this connection. */
+        }
+    }
+
+    /** The subscription is live before looking for a receipt missed by the replaced socket. */
+    async #restore(client: ClientConnection): Promise<void> {
+        this.#recovery?.abort();
+        const recovery: AbortController = new AbortController();
+        this.#recovery = recovery;
+        const signal: AbortSignal = AbortSignal.any([recovery.signal, AbortSignal.timeout(5000)]);
+        try {
+            const { sessionKey, inputId }: StreamAccepted = await this.#accepted;
+            if (sessionKey === undefined || this.#ended || signal.aborted) {
+                return;
+            }
+            if (this.#following !== sessionKey) {
+                await this.#follow(client, sessionKey, signal);
+            }
+            if (
+                this.#following !== sessionKey ||
+                this.#ended ||
+                signal.aborted ||
+                client.hello.features.sessionHistory !== true ||
+                !client.hello.features.methods.includes(Method.SessionsTranscript)
+            ) {
+                return;
+            }
+            let terminal: TurnEndData | undefined;
+            if (
+                inputId !== undefined &&
+                client.hello.features.methods.includes(Method.SessionsTurnReceipt)
+            ) {
+                terminal = await SessionTerminalReader.receipt(
+                    client,
+                    { id: sessionKey, inputId, streamId: this.streamId },
+                    recovery.signal,
+                );
+            } else if (this.#generatedStreamId) {
+                // The older transcript fallback can only identify a transport-generated stream.
+                terminal = await SessionTerminalReader.read(
+                    client,
+                    sessionKey,
+                    this.streamId,
+                    signal,
+                );
+            }
+            if (terminal !== undefined && !recovery.signal.aborted) {
+                this.#finish(terminal);
+            }
+        } catch {
+            /** A missing or unreadable receipt leaves the live stream subscribed. */
+        } finally {
+            if (this.#recovery === recovery) {
+                this.#recovery = undefined;
+            }
         }
     }
 
@@ -280,16 +373,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 if (frame.data.streamId !== this.streamId) {
                     return;
                 }
-                if (frame.data.ok && frame.data.result !== undefined) {
-                    this.#completion.resolve(frame.data.result);
-                    this.#end();
-                } else {
-                    throw new TransportError(
-                        TransportErrorCode.Remote,
-                        frame.data.error?.message ?? 'Turn failed without a result',
-                        frame.data.error,
-                    );
-                }
+                this.#finishLive(frame.data);
             }
         } catch (error: unknown) {
             void this.#cancel(asError(error));
@@ -300,11 +384,47 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     static #record(value: JsonValue): value is JsonObject {
         return typeof value === 'object' && value !== null && !Array.isArray(value);
     }
+
+    /** A caller-chosen stream id can recur on another connection; its input id cannot. */
+    #finishLive(data: TurnEndData): void {
+        if (this.#requiresLiveInput) {
+            if (this.#liveReceiptId === undefined) {
+                this.#earlyTerminal = data;
+                return;
+            }
+            if (this.#liveReceiptId !== null && data.historyId !== this.#liveReceiptId) {
+                return;
+            }
+        }
+        this.#finish(data);
+    }
+
+    /** A live or saved receipt settles this observer without issuing a cancellation. */
+    #finish(data: TurnEndData): void {
+        if (this.#ended) {
+            return;
+        }
+        if (data.ok && data.result !== undefined) {
+            this.#completion.resolve(data.result);
+            this.#end();
+        } else {
+            this.#end(
+                new TransportError(
+                    TransportErrorCode.Remote,
+                    data.error?.message ?? 'Turn failed without a result',
+                    data.error,
+                ),
+            );
+        }
+    }
     #end(error?: Error): void {
         if (this.#ended) {
             return;
         }
         this.#ended = true;
+        this.#earlyTerminal = undefined;
+        this.#recovery?.abort();
+        this.#recovery = undefined;
         const following: string | undefined = this.#following;
         const client: ClientConnection | undefined = this.#client;
         this.#following = undefined;
