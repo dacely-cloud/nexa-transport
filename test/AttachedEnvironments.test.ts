@@ -43,7 +43,11 @@ class EnvironmentGateway {
     #next: number = 0;
     readonly #waiters: Map<string, (result: JsonValue) => void> = new Map();
 
-    public constructor(scoped: boolean = false, replicas: boolean = false) {
+    public constructor(
+        scoped: boolean = false,
+        replicas: boolean = false,
+        pdfText: boolean = false,
+    ) {
         this.gateway = new TestGateway({
             ...hello,
             features: {
@@ -51,6 +55,7 @@ class EnvironmentGateway {
                 attachedEnvironments: true,
                 ...(scoped ? { attachedScopedExec: true } : {}),
                 ...(replicas ? { attachedReplicas: true } : {}),
+                ...(pdfText ? { attachedPdfText: true } : {}),
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -148,8 +153,12 @@ afterEach(async (): Promise<void> => {
 });
 
 /** Connects a client to a fresh environment-serving peer. */
-async function connect(scoped: boolean = false, replicas: boolean = false): Promise<NexaClient> {
-    peer = new EnvironmentGateway(scoped, replicas);
+async function connect(
+    scoped: boolean = false,
+    replicas: boolean = false,
+    pdfText: boolean = false,
+): Promise<NexaClient> {
+    peer = new EnvironmentGateway(scoped, replicas, pdfText);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
@@ -334,6 +343,54 @@ describe('AttachedEnvironmentHost', (): void => {
                 expect(seen).toEqual(['regular', 'scoped']);
             }
             await host.detach();
+        },
+    );
+
+    it.each([true, false])(
+        'offers PDF text only after negotiation (%s)',
+        async (available: boolean): Promise<void> => {
+            const connected: NexaClient = await connect(true, false, available);
+            const called: string[] = [];
+            const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                {
+                    name: 'Read-only documents',
+                    platform: 'linux',
+                    root: '/app',
+                    verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                    pdfText: true,
+                },
+                {
+                    ...handlers(),
+                    pdfText: (
+                        operation,
+                    ): Promise<Extract<AttachedEnvironmentResult, { kind: 'pdf-text' }>> => {
+                        called.push(operation.path);
+                        return Promise.resolve({
+                            kind: 'pdf-text',
+                            text: 'Neutral content.',
+                            pages: 1,
+                            truncated: false,
+                        });
+                    },
+                },
+            );
+            try {
+                expect(peer?.attachments[0]?.params['pdfText']).toBe(available ? true : undefined);
+                const result: JsonValue | undefined = await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'pdf-text',
+                    operation: { kind: 'pdf-text', path: '/app/neutral.pdf', maxPages: 2 },
+                });
+                expect(result).toMatchObject(
+                    available
+                        ? { kind: 'pdf-text', text: 'Neutral content.', pages: 1, truncated: false }
+                        : { kind: 'error', code: 'unsupported' },
+                );
+                expect(called).toEqual(available ? ['/app/neutral.pdf'] : []);
+            } finally {
+                await host.detach();
+            }
         },
     );
 

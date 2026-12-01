@@ -194,6 +194,14 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         );
     }
 
+    /** Whether the gateway may request isolated text decoding from an opted-in owner. */
+    public static pdfTextSupported(client: NexaClient): boolean {
+        return (
+            AttachedEnvironmentHost.supported(client) &&
+            client.hello.features.attachedPdfText === true
+        );
+    }
+
     /**
      * Attaches an environment and starts answering its requests.
      *
@@ -212,13 +220,18 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             );
         }
         const { replicas: provider, ...serving } = options;
+        const { pdfText, ...base }: AttachEnvironmentParams = definition;
+        const offered: AttachEnvironmentParams = {
+            ...base,
+            ...(pdfText === true && handlers.pdfText !== undefined ? { pdfText } : {}),
+        };
         const replication: AttachedEnvironmentReplication | undefined =
             provider !== undefined && AttachedEnvironmentHost.replicasSupported(client)
                 ? provider.replication
                 : undefined;
         const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
             client,
-            definition,
+            offered,
             replication,
             options.key,
         );
@@ -228,7 +241,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         );
         const host: AttachedEnvironmentHost = new AttachedEnvironmentHost(
             client,
-            definition,
+            offered,
             handlers,
             serving,
             environment,
@@ -271,6 +284,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     ): AttachEnvironmentParams {
         const {
             verification,
+            pdfText,
             replication: _declared,
             replicaOf,
             key: _key,
@@ -286,6 +300,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 : {}),
             ...(verification !== undefined && client.hello.features.attachedScopedExec === true
                 ? { verification }
+                : {}),
+            ...(pdfText === true &&
+            verification !== undefined &&
+            client.hello.features.attachedScopedExec === true &&
+            client.hello.features.attachedPdfText === true
+                ? { pdfText }
                 : {}),
             ...(replication === undefined ? {} : { replication }),
             ...(replicas && replicaOf !== undefined ? { replicaOf } : {}),
@@ -509,6 +529,19 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 return this.#exec(operation, context);
             case 'read':
                 return this.#handlers.read(operation, context);
+            case 'pdf-text':
+                if (
+                    this.#definition.pdfText !== true ||
+                    this.#verification === undefined ||
+                    this.#handlers.pdfText === undefined ||
+                    this.#client.hello.features.attachedPdfText !== true
+                ) {
+                    throw new AttachedEnvironmentFailure(
+                        'unsupported',
+                        'This environment does not offer PDF text extraction',
+                    );
+                }
+                return this.#handlers.pdfText(operation, context);
             case 'write':
                 return this.#handlers.write(operation, context);
             case 'list':

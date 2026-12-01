@@ -8,6 +8,8 @@ import type {
     AttachedEnvironmentExecResult,
     AttachedEnvironmentList,
     AttachedEnvironmentListResult,
+    AttachedEnvironmentPdfText,
+    AttachedEnvironmentPdfTextResult,
     AttachedEnvironmentRead,
     AttachedEnvironmentReadResult,
     AttachedEnvironmentRemove,
@@ -48,6 +50,11 @@ export interface AttachedEnvironmentHandlers {
         operation: AttachedEnvironmentRead,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentReadResult>;
+    /** Publishes bounded text only after joining its isolated decode and retaining the file's read grant. */
+    pdfText?(
+        operation: AttachedEnvironmentPdfText,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentPdfTextResult>;
     /** Writes a whole file. */
     write(
         operation: AttachedEnvironmentWrite,

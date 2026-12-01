@@ -41,6 +41,13 @@ export class AttachedEnvironmentResults {
                           `The file is ${String(Math.floor((result.data.length * 3) / 4))} bytes, more than one ${String(frameBytes)}-byte gateway frame can carry`,
                       )
                     : result;
+            case 'pdf-text':
+                return result.text.length > 10_000 ||
+                    AttachedEnvironmentResults.#bytes(JSON.stringify(result)) > budget
+                    ? AttachedEnvironmentResults.#tooLarge(
+                          'The PDF text receipt exceeds the attachment response limit',
+                      )
+                    : result;
             case 'list':
                 return result.entries.length > AttachedEnvironmentResults.maximumEntries ||
                     AttachedEnvironmentResults.#bytes(JSON.stringify(result)) > budget
