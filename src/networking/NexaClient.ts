@@ -1,5 +1,4 @@
 import type { ClientConnection } from './ClientConnection.js';
-import { ErrorCode } from 'nexa-protocol/core/ErrorTypes.js';
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
@@ -28,6 +27,7 @@ import { materializeError, rethrow } from './ErrorStack.js';
 import { BinaryChunks } from 'nexa-protocol/media/BinaryChunks.js';
 import { InboundCapacity } from './InboundCapacity.js';
 import { ClientResources } from './ClientResources.js';
+import { conversationUnavailable, isConversationUnavailable } from './ConversationAccess.js';
 import { InboundConsumerCredit } from './InboundConsumerCredit.js';
 import { BinaryInputReservation } from 'nexa-protocol/media/BinaryInputReservation.js';
 import { BinaryAdmissionError } from 'nexa-protocol/media/BinaryAdmissionError.js';
@@ -660,14 +660,13 @@ export class NexaClient implements ClientConnection {
                 return;
             }
         } catch (error: unknown) {
-            if (
-                !(error instanceof TransportError) ||
-                error.code !== TransportErrorCode.Remote ||
-                error.remote?.code !== ErrorCode.NotFound ||
-                error.remote.retryable
-            ) {
+            if (!isConversationUnavailable(error)) {
                 throw error;
             }
+            this.#subscriptions.delete(sessionId);
+            const failure: TransportError = conversationUnavailable(error);
+            this.#notify((): void => ClientResources.loseSession(this, sessionId, failure));
+            return;
         }
         this.#subscriptions.delete(sessionId);
     }

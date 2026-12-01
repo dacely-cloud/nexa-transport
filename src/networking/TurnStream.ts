@@ -17,6 +17,7 @@ import type { GatewayEvent } from './ClientEvents.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 import { materializeError } from './ErrorStack.js';
 import { SessionTerminalReader } from './SessionTerminalReader.js';
+import { conversationUnavailable, isConversationUnavailable } from './ConversationAccess.js';
 
 /** A turn's events, terminal result, and server-side cancellation handle. */
 export class TurnStream implements AsyncIterable<WireTurnEvent> {
@@ -27,6 +28,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     #unlisten: (() => void) | undefined;
     #unclose: (() => void) | undefined;
     #unreconnect: (() => void) | undefined;
+    #unwatchSession: (() => void) | undefined;
     /** Set once the connection was restored after the stream started; its server run id changed. */
     #reconnected: boolean = false;
     readonly #resumable: boolean;
@@ -194,6 +196,18 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 );
                 return;
             }
+            if (
+                !this.#ended &&
+                this.#resumable &&
+                accepted.sessionKey !== undefined &&
+                client !== undefined
+            ) {
+                this.#unwatchSession = ClientResources.watchSession(
+                    client,
+                    accepted.sessionKey,
+                    (failure: TransportError): void => this.#loseConversation(failure),
+                );
+            }
             if (this.#requiresLiveInput) {
                 this.#liveReceiptId =
                     accepted.inputId === undefined ? null : `end:${accepted.inputId}`;
@@ -235,10 +249,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         sessionId: string,
         signal?: AbortSignal,
     ): Promise<void> {
-        if (!client.hello.features.methods.includes(Method.SessionsSubscribe)) {
-            return;
-        }
         try {
+            if (!client.hello.features.methods.includes(Method.SessionsSubscribe)) {
+                return;
+            }
             await client.call(
                 Method.SessionsSubscribe,
                 { sessionId },
@@ -249,8 +263,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 return;
             }
             this.#following = sessionId;
-        } catch {
-            /** Without the subscription the stream still receives a run that continues on this connection. */
+        } catch (error: unknown) {
+            if (signal?.aborted !== true && isConversationUnavailable(error)) {
+                this.#loseConversation(conversationUnavailable(error));
+            }
         }
     }
 
@@ -300,8 +316,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             if (terminal !== undefined && !recovery.signal.aborted) {
                 this.#finish(terminal);
             }
-        } catch {
-            /** A missing or unreadable receipt leaves the live stream subscribed. */
+        } catch (error: unknown) {
+            if (!recovery.signal.aborted && isConversationUnavailable(error)) {
+                this.#loseConversation(conversationUnavailable(error));
+            }
         } finally {
             if (this.#recovery === recovery) {
                 this.#recovery = undefined;
@@ -426,6 +444,14 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             );
         }
     }
+
+    /** Authorization loss settles this local view without a remote cancellation or unsubscribe. */
+    #loseConversation(failure: TransportError): void {
+        this.#following = undefined;
+        this.#events.discard();
+        this.#end(failure);
+    }
+
     #end(error?: Error): void {
         if (this.#ended) {
             return;
@@ -447,9 +473,11 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         this.#unlisten?.();
         this.#unclose?.();
         this.#unreconnect?.();
+        this.#unwatchSession?.();
         this.#unlisten = undefined;
         this.#unclose = undefined;
         this.#unreconnect = undefined;
+        this.#unwatchSession = undefined;
         this.#client = undefined;
         clearTimeout(this.#timer);
         this.#timer = undefined;

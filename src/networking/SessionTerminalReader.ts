@@ -11,6 +11,7 @@ import type { TurnEndData } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import { historyRecord, sessionHistory } from 'nexa-protocol/schema/Validators.js';
 import type { ClientConnection } from './ClientConnection.js';
 import type { GatewayEvent, SavedHistorySnapshot } from './ClientEvents.js';
+import { isConversationUnavailable } from './ConversationAccess.js';
 import { SessionHistoryReader } from './SessionHistoryReader.js';
 
 /** Reads a recent saved terminal receipt without replaying conversation events. */
@@ -79,8 +80,11 @@ export class SessionTerminalReader {
         const request: AbortSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
         try {
             return await this.#readReceipt(client, identity, request);
-        } catch {
+        } catch (error: unknown) {
             signal.throwIfAborted();
+            if (isConversationUnavailable(error)) {
+                throw error;
+            }
             return undefined;
         }
     }

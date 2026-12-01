@@ -760,7 +760,7 @@ it('reconnects, restores subscriptions and never repeats an interrupted mutation
 });
 
 it.each([true, false])(
-    'handles a restored subscription error according to its retryable flag=%s without replaying a mutation',
+    'handles a restored subscription upstream error according to its retryable flag=%s without replaying a mutation',
     async (retryable: boolean): Promise<void> => {
         const connected: NexaClient = await connect();
         if (gateway === undefined) {
@@ -780,10 +780,10 @@ it.each([true, false])(
                         id: request.id,
                         ok: false,
                         error: {
-                            code: retryable ? 'upstream' : 'forbidden',
+                            code: 'upstream',
                             message: retryable
                                 ? 'Temporarily unavailable during restart'
-                                : 'Access revoked',
+                                : 'Subscription restore failed',
                             retryable,
                         },
                     }),

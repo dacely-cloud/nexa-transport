@@ -13,11 +13,22 @@ import type { TurnStream } from '../src/networking/TurnStream.js';
 import { hello, result, TestGateway, type Request } from './Support.js';
 
 const conversation: string = 'test::recovered';
+const independent: string = 'test::independent';
 const inputId: string = '73e64fa7-3fcb-4d10-a755-2453896c6337';
 const stopped: WireError = { code: 'aborted', message: 'Stopped.', retryable: false };
 const timeLimit: WireError = {
     code: 'timeout',
     message: 'The turn reached its time limit',
+    retryable: false,
+};
+const missingConversation: WireError = {
+    code: 'not-found',
+    message: 'Conversation unavailable',
+    retryable: false,
+};
+const forbiddenConversation: WireError = {
+    code: 'forbidden',
+    message: 'Conversation ownership changed',
     retryable: false,
 };
 
@@ -31,6 +42,9 @@ class ReconnectPeer {
     public bytesRead: number = 0;
     public holdPage: ((send: () => void) => void) | undefined;
     public receipt: SessionHistoryRange | null = null;
+    public receiptFailure: WireError | undefined;
+    public subscriptionFailure: WireError | undefined;
+    public holdSubscription: boolean = false;
     public beforeAccept: ((streamId: string) => void) | undefined;
     public readonly firstReceiptRequest: PromiseWithResolvers<undefined> =
         Promise.withResolvers<undefined>();
@@ -57,6 +71,7 @@ class ReconnectPeer {
             this.#socket = socket;
             if (request.method === 'agent.stream') {
                 const streamId: string = String(request.params['streamId']);
+                const sessionKey: string = String(request.params['conversationId'] ?? conversation);
                 this.beforeAccept?.(streamId);
                 socket.send(
                     JSON.stringify({
@@ -65,22 +80,66 @@ class ReconnectPeer {
                         result: {
                             streamId,
                             runId: 'active-run',
-                            sessionKey: conversation,
+                            sessionKey,
                             inputId,
                         },
                     }),
                 );
             } else if (request.method === 'sessions.turnReceipt') {
-                expect(request.params['id']).toBe(conversation);
                 expect(request.params['inputId']).toBe(inputId);
-                socket.send(JSON.stringify({ id: request.id, ok: true, result: this.receipt }));
-                this.firstReceiptRequest.resolve(undefined);
+                if (request.params['id'] === conversation) {
+                    socket.send(
+                        JSON.stringify(
+                            this.receiptFailure === undefined
+                                ? { id: request.id, ok: true, result: this.receipt }
+                                : { id: request.id, ok: false, error: this.receiptFailure },
+                        ),
+                    );
+                    this.firstReceiptRequest.resolve(undefined);
+                } else {
+                    expect(request.params['id']).toBe(independent);
+                    socket.send(JSON.stringify({ id: request.id, ok: true, result: null }));
+                }
             } else if (request.method === 'sessions.transcript') {
                 this.#history(socket, request);
+            } else if (
+                request.method === 'sessions.subscribe' &&
+                request.params['sessionId'] === conversation &&
+                this.holdSubscription
+            ) {
+                return;
+            } else if (
+                request.method === 'sessions.subscribe' &&
+                request.params['sessionId'] === conversation &&
+                this.subscriptionFailure !== undefined
+            ) {
+                socket.send(
+                    JSON.stringify({ id: request.id, ok: false, error: this.subscriptionFailure }),
+                );
             } else {
                 socket.send(JSON.stringify({ id: request.id, ok: true, result: { ok: true } }));
             }
         };
+    }
+
+    public async startIndependent(): Promise<TurnStream> {
+        const client: NexaClient | undefined = this.client;
+        if (client === undefined) {
+            throw new Error('The original connection is unavailable');
+        }
+        const turn: TurnStream = client.stream(
+            { message: 'Unrelated work', conversationId: independent },
+            { resumable: true, turnTimeoutMs: null },
+        );
+        await turn.accepted;
+        await vi.waitFor((): void => {
+            expect(
+                this.requests(Method.SessionsSubscribe).some(
+                    (request: Request): boolean => request.params['sessionId'] === independent,
+                ),
+            ).toBe(true);
+        });
+        return turn;
     }
 
     public advertiseReceiptIndex(): void {
@@ -451,3 +510,102 @@ test.each([true, false])(
         expect(peer.requests(Method.SessionsTurnReceipt)).toHaveLength(matchedFirst ? 0 : 1);
     },
 );
+
+test('settles locally if the conversation is gone when the interrupted first subscription reconnects', async (): Promise<void> => {
+    peer = new ReconnectPeer(true);
+    peer.holdSubscription = true;
+    const turn: TurnStream = await peer.start();
+    peer.holdSubscription = false;
+    peer.subscriptionFailure = missingConversation;
+
+    await peer.reconnect();
+    await expect(turn.result).rejects.toMatchObject({
+        code: TransportErrorCode.Remote,
+        remote: missingConversation,
+    });
+    expect(peer.requests(Method.SessionsTurnReceipt)).toHaveLength(0);
+    expect(peer.requests(Method.TasksCancel)).toHaveLength(0);
+    expect(peer.requests(Method.AgentStream)).toHaveLength(1);
+    expect(peer.client?.connected).toBe(true);
+});
+
+test.each([missingConversation, forbiddenConversation])(
+    'isolates a definitive subscription-restore refusal %o to its own conversation',
+    async (failure: WireError): Promise<void> => {
+        peer = new ReconnectPeer(true);
+        const turn: TurnStream = await peer.start();
+        const other: TurnStream = await peer.startIndependent();
+        peer.subscriptionFailure = failure;
+
+        await peer.reconnect();
+        await expect(turn.result).rejects.toMatchObject({
+            code: TransportErrorCode.Remote,
+            remote: { ...failure, message: 'Conversation unavailable' },
+        });
+        const live: TurnEndData = success(
+            other.streamId,
+            'Other observer stayed connected',
+            independent,
+        );
+        peer.terminal(live);
+        await expect(other.result).resolves.toEqual(live.result);
+        expect(
+            peer
+                .requests(Method.SessionsSubscribe)
+                .filter(
+                    (request: Request): boolean => request.params['sessionId'] === conversation,
+                ),
+        ).toHaveLength(2);
+        expect(
+            peer
+                .requests(Method.SessionsTurnReceipt)
+                .every((request: Request): boolean => request.params['id'] === independent),
+        ).toBe(true);
+        expect(peer.requests(Method.TasksCancel)).toHaveLength(0);
+        expect(peer.requests(Method.AgentStream)).toHaveLength(2);
+    },
+);
+
+test('a definitive receipt refusal settles only the revoked observer after an earlier pending result', async (): Promise<void> => {
+    peer = new ReconnectPeer(true);
+    const turn: TurnStream = await peer.start();
+    const other: TurnStream = await peer.startIndependent();
+    await peer.reconnect();
+    await peer.firstReceiptRequest.promise;
+    peer.receiptFailure = forbiddenConversation;
+    peer.checkpoint();
+
+    await expect(turn.result).rejects.toMatchObject({
+        code: TransportErrorCode.Remote,
+        remote: { ...forbiddenConversation, message: 'Conversation unavailable' },
+    });
+    const live: TurnEndData = success(
+        other.streamId,
+        'Other observer stayed connected',
+        independent,
+    );
+    peer.terminal(live);
+    await expect(other.result).resolves.toEqual(live.result);
+    expect(
+        peer
+            .requests(Method.SessionsUnsubscribe)
+            .every((request: Request): boolean => request.params['sessionId'] === independent),
+    ).toBe(true);
+    expect(peer.requests(Method.TasksCancel)).toHaveLength(0);
+    expect(peer.requests(Method.AgentStream)).toHaveLength(2);
+});
+
+test('a retryable receipt refusal leaves the live observer listening for its result', async (): Promise<void> => {
+    peer = new ReconnectPeer(true);
+    const turn: TurnStream = await peer.start();
+    peer.receiptFailure = { ...forbiddenConversation, retryable: true };
+
+    await peer.reconnect();
+    await peer.firstReceiptRequest.promise;
+    const live: TurnEndData = success(turn.streamId, 'The temporary refusal cleared');
+    peer.terminal(live);
+    await expect(turn.result).resolves.toEqual(live.result);
+    expect(peer.requests(Method.SessionsSubscribe)).toHaveLength(2);
+    expect(peer.requests(Method.TasksCancel)).toHaveLength(0);
+    expect(peer.requests(Method.AgentStream)).toHaveLength(1);
+});

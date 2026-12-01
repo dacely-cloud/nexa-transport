@@ -11,8 +11,8 @@ export interface StreamOptions extends CallOptions {
      * Keeps the stream through lost connections the client restores: a gateway that resumes the
      * run (a Maestro run after a gateway restart, or on another replica once the client is back)
      * continues it under the same stream id. After restoring the conversation subscription, the
-     * client can recover a retained terminal receipt missed while disconnected. Pair it with
-     * keyed attached environments.
+     * client can recover a retained terminal receipt missed while disconnected. A definitive loss
+     * of access to that conversation ends its local observer. Pair it with keyed attached environments.
      */
     readonly resumable?: boolean;
 }
