@@ -31,6 +31,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     #reconnected: boolean = false;
     readonly #resumable: boolean;
     readonly #generatedStreamId: boolean;
+    readonly #indexedReceiptsAtOpen: boolean;
     readonly #requiresLiveInput: boolean;
     #liveReceiptId: string | null | undefined;
     #earlyTerminal: TurnEndData | undefined;
@@ -80,9 +81,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         this.#resumable = options.resumable === true;
         this.#signal = options.signal;
         this.#generatedStreamId = params.streamId === undefined;
-        this.#requiresLiveInput =
-            !this.#generatedStreamId &&
-            client.hello.features.methods.includes(Method.SessionsTurnReceipt);
+        this.#indexedReceiptsAtOpen = client.hello.features.methods.includes(
+            Method.SessionsTurnReceipt,
+        );
+        this.#requiresLiveInput = !this.#generatedStreamId && this.#indexedReceiptsAtOpen;
         this.streamId = params.streamId ?? crypto.randomUUID();
         this.#measure = new JsonSerializedBytes(bytes);
         this.#events = new EventStream(limit, bytes, ClientResources.retainer(client));
@@ -199,6 +201,12 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 this.#earlyTerminal = undefined;
                 if (early !== undefined) {
                     this.#finishLive(early);
+                    if (!this.#ended && accepted.sessionKey !== undefined && client !== undefined) {
+                        // Another input may have used the same stream id before this acknowledgement.
+                        // The retained receipt can disambiguate without buffering more frames.
+                        void this.#restore(client);
+                        return;
+                    }
                 }
             }
             if (
@@ -271,6 +279,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             }
             let terminal: TurnEndData | undefined;
             if (
+                this.#indexedReceiptsAtOpen &&
                 inputId !== undefined &&
                 client.hello.features.methods.includes(Method.SessionsTurnReceipt)
             ) {
@@ -389,7 +398,7 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     #finishLive(data: TurnEndData): void {
         if (this.#requiresLiveInput) {
             if (this.#liveReceiptId === undefined) {
-                this.#earlyTerminal = data;
+                this.#earlyTerminal ??= data;
                 return;
             }
             if (this.#liveReceiptId !== null && data.historyId !== this.#liveReceiptId) {

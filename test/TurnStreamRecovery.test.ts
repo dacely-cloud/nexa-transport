@@ -31,22 +31,23 @@ class ReconnectPeer {
     public bytesRead: number = 0;
     public holdPage: ((send: () => void) => void) | undefined;
     public receipt: SessionHistoryRange | null = null;
+    public beforeAccept: ((streamId: string) => void) | undefined;
     public readonly firstReceiptRequest: PromiseWithResolvers<undefined> =
         Promise.withResolvers<undefined>();
+    readonly #methods: string[];
     #socket: WebSocket | undefined;
     #sequence: number = 1;
 
     public constructor(exactReceipts: boolean = false) {
+        this.#methods = hello.features.methods.filter(
+            (method: string): boolean => exactReceipts || method !== 'sessions.turnReceipt',
+        );
         this.gateway = new TestGateway({
             ...hello,
             features: {
                 ...hello.features,
                 sessionHistory: true,
-                methods: exactReceipts
-                    ? hello.features.methods
-                    : hello.features.methods.filter(
-                          (method: string): boolean => method !== 'sessions.turnReceipt',
-                      ),
+                methods: this.#methods,
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -55,15 +56,17 @@ class ReconnectPeer {
             }
             this.#socket = socket;
             if (request.method === 'agent.stream') {
+                const streamId: string = String(request.params['streamId']);
+                this.beforeAccept?.(streamId);
                 socket.send(
                     JSON.stringify({
                         id: request.id,
                         ok: true,
                         result: {
-                            streamId: request.params['streamId'],
+                            streamId,
                             runId: 'active-run',
                             sessionKey: conversation,
-                            ...(exactReceipts ? { inputId } : {}),
+                            inputId,
                         },
                     }),
                 );
@@ -80,6 +83,10 @@ class ReconnectPeer {
         };
     }
 
+    public advertiseReceiptIndex(): void {
+        this.#methods.push('sessions.turnReceipt');
+    }
+
     public async start(streamId?: string): Promise<TurnStream> {
         const client: NexaClient = await NexaClient.connect({ url: await this.gateway.url() });
         this.client = client;
@@ -88,9 +95,11 @@ class ReconnectPeer {
             { resumable: true, turnTimeoutMs: null },
         );
         await turn.accepted;
-        await vi.waitFor((): void => {
-            expect(this.requests(Method.SessionsSubscribe)).toHaveLength(1);
-        });
+        if (this.beforeAccept === undefined) {
+            await vi.waitFor((): void => {
+                expect(this.requests(Method.SessionsSubscribe)).toHaveLength(1);
+            });
+        }
         return turn;
     }
 
@@ -307,6 +316,33 @@ test('a caller-chosen stream id cannot match an earlier unindexed completion', a
     await expect(turn.result).resolves.toEqual(live.result);
 });
 
+test('an old gateway opening keeps its compatible receipt when the replacement advertises the index', async (): Promise<void> => {
+    peer = new ReconnectPeer();
+    const turn: TurnStream = await peer.start();
+    const matching: TurnEndData = success(turn.streamId, 'Saved by the old gateway');
+    peer.journal = Buffer.from(saved(matching));
+    peer.advertiseReceiptIndex();
+
+    await peer.reconnect();
+    await expect(turn.result).resolves.toEqual(matching.result);
+    expect(peer.requests(Method.SessionsTurnReceipt)).toHaveLength(0);
+    expect(peer.requests(Method.SessionsTranscript)).toHaveLength(2);
+});
+
+test('a caller id accepted by an old gateway does not replay an unrelated terminal after the upgrade', async (): Promise<void> => {
+    peer = new ReconnectPeer();
+    const turn: TurnStream = await peer.start('reused-through-upgrade');
+    peer.journal = Buffer.from(saved(success(turn.streamId, 'Another input’s answer')));
+    peer.advertiseReceiptIndex();
+
+    await peer.reconnect();
+    const live: TurnEndData = success(turn.streamId, 'Current answer');
+    peer.terminal(live);
+    await expect(turn.result).resolves.toEqual(live.result);
+    expect(peer.requests(Method.SessionsTurnReceipt)).toHaveLength(0);
+    expect(peer.requests(Method.SessionsTranscript)).toHaveLength(0);
+});
+
 test('uses the accepted input identity for a reused stream and reads only the indexed terminal record', async (): Promise<void> => {
     peer = new ReconnectPeer(true);
     const turn: TurnStream = await peer.start('reused-by-caller');
@@ -382,3 +418,36 @@ test('later durable checkpoints wake an idle observer after eager repair, and co
     expect(peer.requests(Method.SessionsTurnReceipt)).toHaveLength(4);
     expect(peer.requests(Method.SessionsTranscript)).toHaveLength(1);
 }, 9000);
+
+test.each([true, false])(
+    'settles only the accepted input when two terminal frames arrive before acknowledgement, matched first=%s',
+    async (matchedFirst: boolean): Promise<void> => {
+        peer = new ReconnectPeer(true);
+        peer.beforeAccept = (streamId: string): void => {
+            const matching: TurnEndData = {
+                ...success(streamId, 'Accepted answer'),
+                historyId: `end:${inputId}`,
+            };
+            const unrelated: TurnEndData = {
+                ...success(streamId, 'Another connection’s answer'),
+                historyId: 'end:another-input',
+            };
+            indexReceipt(peer, matching);
+            peer.terminal(matchedFirst ? matching : unrelated);
+            peer.terminal(matchedFirst ? unrelated : matching);
+        };
+
+        const turn: TurnStream = await peer.start('reused-before-accept');
+        await expect(turn.result).resolves.toEqual(
+            success(turn.streamId, 'Accepted answer').result,
+        );
+        expect(
+            peer.gateway.requests.filter(
+                (request: Request): boolean => request.method === 'connect',
+            ),
+        ).toHaveLength(1);
+        expect(peer.requests(Method.AgentStream)).toHaveLength(1);
+        expect(peer.requests(Method.TasksCancel)).toHaveLength(0);
+        expect(peer.requests(Method.SessionsTurnReceipt)).toHaveLength(matchedFirst ? 0 : 1);
+    },
+);
