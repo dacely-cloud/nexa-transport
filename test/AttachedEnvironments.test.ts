@@ -3,11 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     AttachedEnvironmentCleanup,
+    AttachedEnvironmentExcelTextLimit,
     AttachedEnvironmentPdfPageLimit,
     AttachedEnvironmentProcesses,
     AttachedEnvironmentReplication,
     AttachedEnvironmentVerification,
     type AttachedEnvironment,
+    type AttachedEnvironmentExcelText,
+    type AttachedEnvironmentExcelTextResult,
     type AttachedEnvironmentExecResult,
     type AttachedEnvironmentPromotedResult,
     type AttachedEnvironmentReplicate,
@@ -15,7 +18,10 @@ import {
     type AttachedEnvironmentResult,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
-import { environmentsRespondParams } from 'nexa-protocol/schema/Validators.js';
+import {
+    environmentsAttachParams,
+    environmentsRespondParams,
+} from 'nexa-protocol/schema/Validators.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import {
@@ -49,6 +55,7 @@ class EnvironmentGateway {
         replicas: boolean = false,
         pdfText: boolean = false,
         pdfPage: boolean = false,
+        excelText: boolean = false,
     ) {
         this.gateway = new TestGateway({
             ...hello,
@@ -59,6 +66,7 @@ class EnvironmentGateway {
                 ...(replicas ? { attachedReplicas: true } : {}),
                 ...(pdfText ? { attachedPdfText: true } : {}),
                 ...(pdfPage ? { attachedPdfPage: true } : {}),
+                ...(excelText ? { attachedExcelText: true } : {}),
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -161,11 +169,186 @@ async function connect(
     replicas: boolean = false,
     pdfText: boolean = false,
     pdfPage: boolean = false,
+    excelText: boolean = false,
 ): Promise<NexaClient> {
-    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage);
+    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage, excelText);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
+
+const workbookOperation: AttachedEnvironmentExcelText = {
+    kind: 'excel-text',
+    path: '/work/neutral.xls',
+    maxSheets: 2,
+};
+
+const workbookText: AttachedEnvironmentExcelTextResult = {
+    kind: 'excel-text',
+    text: 'Neutral worksheet projection.',
+    sheets: 1,
+    truncated: false,
+    includesNumericCaches: true,
+};
+
+describe('attached workbook wire contract', (): void => {
+    it('validates the optional flag, exact request fields and bounded results', (): void => {
+        const attach = { name: 'Neutral', platform: 'linux', root: '/work' };
+        expect(environmentsAttachParams({ ...attach, excelText: true })).toBe(true);
+        expect(environmentsAttachParams({ ...attach, excelText: false })).toBe(false);
+        const event = { environmentId: 'attached:one', requestId: 'excel-1' };
+        expect(isEventData('environment.request', { ...event, operation: workbookOperation })).toBe(
+            true,
+        );
+        for (const changes of [
+            { path: '' },
+            { path: '😀'.repeat(2049) },
+            { maxSheets: 0 },
+            { maxSheets: 1.5 },
+            { maxSheets: 2001 },
+            { maxSheets: Number.MAX_SAFE_INTEGER },
+            { argv: ['unrelated'] },
+        ]) {
+            expect(
+                isEventData('environment.request', {
+                    ...event,
+                    operation: { ...workbookOperation, ...changes },
+                }),
+            ).toBe(false);
+        }
+        const reply = { requestId: 'excel-1' };
+        expect(environmentsRespondParams({ ...reply, result: workbookText })).toBe(true);
+        expect(
+            environmentsRespondParams({
+                ...reply,
+                result: { kind: 'error', code: 'denied', message: 'Outside the workbook grant' },
+            }),
+        ).toBe(true);
+        for (const changes of [
+            { sheets: 0 },
+            { sheets: 1.5 },
+            { sheets: 2001 },
+            { text: '😀'.repeat(5001) },
+            { includesNumericCaches: undefined },
+            { truncated: 'true' },
+            { extra: true },
+        ]) {
+            expect(
+                environmentsRespondParams({ ...reply, result: { ...workbookText, ...changes } }),
+            ).toBe(false);
+        }
+    });
+
+    it.each([
+        [true, true, true, true],
+        [false, true, true, false],
+        [true, false, true, false],
+        [true, true, false, false],
+    ])(
+        'negotiates scoped workbook extraction (%s, %s, %s, %s)',
+        async (
+            scoped: boolean,
+            advertised: boolean,
+            ownerScoped: boolean,
+            permitted: boolean,
+        ): Promise<void> => {
+            const connected: NexaClient = await connect(scoped, false, false, false, advertised);
+            expect(AttachedEnvironmentHost.excelTextSupported(connected)).toBe(
+                scoped && advertised,
+            );
+            const called: string[] = [];
+            const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                {
+                    name: 'Read-only workbook',
+                    platform: 'linux',
+                    root: '/work',
+                    excelText: true,
+                    ...(ownerScoped
+                        ? { verification: AttachedEnvironmentVerification.ProcessTreeV1 }
+                        : {}),
+                },
+                {
+                    ...handlers(),
+                    excelText: (
+                        operation: AttachedEnvironmentExcelText,
+                    ): Promise<AttachedEnvironmentExcelTextResult> => {
+                        called.push(operation.path);
+                        if (operation.path !== workbookOperation.path) {
+                            throw new AttachedEnvironmentFailure(
+                                'denied',
+                                'Outside the workbook grant',
+                            );
+                        }
+                        return Promise.resolve(workbookText);
+                    },
+                },
+            );
+            try {
+                expect(peer?.attachments[0]?.params['excelText']).toBe(
+                    permitted ? true : undefined,
+                );
+                const result: JsonValue | undefined = await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'excel-1',
+                    operation: workbookOperation,
+                });
+                expect(result).toMatchObject(
+                    permitted ? workbookText : { kind: 'error', code: 'unsupported' },
+                );
+                expect(called).toEqual(permitted ? [workbookOperation.path] : []);
+                if (permitted) {
+                    expect(
+                        await peer?.ask({
+                            environmentId: host.id,
+                            requestId: 'excel-outside',
+                            operation: { ...workbookOperation, path: '/outside/neutral.xls' },
+                        }),
+                    ).toMatchObject({ kind: 'error', code: 'denied' });
+                }
+            } finally {
+                await host.detach();
+            }
+        },
+    );
+
+    it('refuses an impossible sheet count and fits workbook output within the original frame budget', async (): Promise<void> => {
+        const connected: NexaClient = await connect(true, false, false, false, true);
+        await using host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            connected,
+            {
+                name: 'Read-only workbook',
+                platform: 'linux',
+                root: '/work',
+                excelText: true,
+                verification: AttachedEnvironmentVerification.ProcessTreeV1,
+            },
+            {
+                ...handlers(),
+                excelText: (): Promise<AttachedEnvironmentExcelTextResult> =>
+                    Promise.resolve({ ...workbookText, sheets: 3 }),
+            },
+        );
+        expect(
+            await peer?.ask({
+                environmentId: host.id,
+                requestId: 'excel-count',
+                operation: workbookOperation,
+            }),
+        ).toMatchObject({ kind: 'error', code: 'failed' });
+        expect(
+            AttachedEnvironmentResults.fit(
+                {
+                    ...workbookText,
+                    text: 'a'.repeat(AttachedEnvironmentExcelTextLimit.TextChars + 1),
+                },
+                512_000,
+            ),
+        ).toMatchObject({ kind: 'error', code: 'failed' });
+        expect(
+            AttachedEnvironmentResults.fit({ ...workbookText, text: '🚉'.repeat(200) }, 1300),
+        ).toMatchObject({ kind: 'error', code: 'failed' });
+    });
+});
 
 describe('environment.request events', (): void => {
     it('validates the event payload against the wire schema', (): void => {
@@ -570,6 +753,7 @@ class FakeReplicas implements AttachedEnvironmentReplicaProvider<string> {
     public readonly logs: Map<string, string[]> = new Map();
     public refusal: AttachedEnvironmentFailure | undefined;
     public promoteFailure: AttachedEnvironmentFailure | undefined;
+    public workbook: AttachedEnvironmentHandlers['excelText'];
 
     public replicate(
         operation: AttachedEnvironmentReplicate,
@@ -587,8 +771,17 @@ class FakeReplicas implements AttachedEnvironmentReplicaProvider<string> {
                 platform: 'linux',
                 root: '/work',
                 replication: AttachedEnvironmentReplication.FilesystemV1,
+                ...(this.workbook === undefined
+                    ? {}
+                    : {
+                          verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                          excelText: true,
+                      }),
             },
-            handlers: handlers(log),
+            handlers: {
+                ...handlers(log),
+                ...(this.workbook === undefined ? {} : { excelText: this.workbook }),
+            },
             processes: AttachedEnvironmentProcesses.NotCarried,
             replica: handle,
         });
@@ -615,6 +808,56 @@ class FakeReplicas implements AttachedEnvironmentReplicaProvider<string> {
 }
 
 describe('AttachedEnvironmentHost replicas', (): void => {
+    it.each([true, false])(
+        'a scoped workbook replica cannot widen parent opt-in (%s)',
+        async (parentOptedIn: boolean): Promise<void> => {
+            const connected: NexaClient = await connect(true, true, false, false, true);
+            const replicas: FakeReplicas = new FakeReplicas();
+            const calls: string[] = [];
+            replicas.workbook = (
+                operation: AttachedEnvironmentExcelText,
+            ): Promise<AttachedEnvironmentExcelTextResult> => {
+                calls.push(operation.path);
+                return Promise.resolve(workbookText);
+            };
+            await using host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                {
+                    name: 'Workbook source',
+                    platform: 'linux',
+                    root: '/work',
+                    verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                    ...(parentOptedIn ? { excelText: true } : {}),
+                },
+                { ...handlers(), excelText: replicas.workbook },
+                { replicas },
+            );
+            const gateway: EnvironmentGateway | undefined = peer;
+            if (gateway === undefined) {
+                throw new Error('Missing workbook gateway fixture');
+            }
+            const childId: string = replicaIdOf(
+                await gateway.ask({
+                    environmentId: host.id,
+                    requestId: 'excel-copy',
+                    operation: { kind: 'replicate' },
+                }),
+            );
+            expect(gateway.attachments[1]?.params['replicaOf']).toBe(host.id);
+            expect(gateway.attachments[1]?.params['excelText']).toBe(
+                parentOptedIn ? true : undefined,
+            );
+            expect(
+                await gateway.ask({
+                    environmentId: childId,
+                    requestId: 'excel-child',
+                    operation: workbookOperation,
+                }),
+            ).toMatchObject(parentOptedIn ? workbookText : { kind: 'error', code: 'unsupported' });
+            expect(calls).toEqual(parentOptedIn ? [workbookOperation.path] : []);
+        },
+    );
+
     /** Attaches a source served by `replicas` on a gateway that does or does not serve replicas. */
     async function source(
         replicas: FakeReplicas,
@@ -989,6 +1232,164 @@ describe('NodeDirectoryEnvironment', (): void => {
 });
 
 describe('AttachedEnvironmentHost under a key', (): void => {
+    it.each([
+        [true, true],
+        [false, true],
+        [true, false],
+    ])(
+        'does not replay workbook text across keyed reconnect (%s, %s)',
+        async (capableAfterReconnect: boolean, sameAttachment: boolean): Promise<void> => {
+            const gateway: EnvironmentGateway = new EnvironmentGateway();
+            peer = gateway;
+            const excelFeature: Pick<typeof hello.features, 'attachedExcelText'> = {
+                attachedExcelText: true,
+            };
+            const features = {
+                ...hello.features,
+                ...excelFeature,
+                attachedEnvironments: true,
+                attachedEnvironmentKeys: true,
+                attachedScopedExec: true,
+            } as const;
+            const mutableFeatures = { ...features };
+            const keyed: TestGateway = new TestGateway({ ...hello, features: mutableFeatures });
+            await gateway.gateway.close();
+            Object.defineProperty(gateway, 'gateway', { value: keyed });
+
+            let socket: WebSocket | undefined;
+            let connectCount: number = 0;
+            let seq: number = 1000;
+            let acknowledge: (() => void) | undefined;
+            const query = (requestId: string): string =>
+                JSON.stringify({
+                    event: 'environment.request',
+                    seq: (seq += 1),
+                    data: {
+                        environmentId: 'attached:kept',
+                        requestId,
+                        operation: workbookOperation,
+                    },
+                });
+            keyed.handler = (writer: WebSocket, request: Request): void => {
+                if (request.method === 'environments.attach') {
+                    socket = writer;
+                    connectCount += 1;
+                    const respond = (): void =>
+                        writer.send(
+                            JSON.stringify({
+                                id: request.id,
+                                ok: true,
+                                result: {
+                                    id:
+                                        connectCount === 1 || sameAttachment
+                                            ? 'attached:kept'
+                                            : 'attached:replacement',
+                                    name: 'Workbook',
+                                    platform: 'linux',
+                                    root: '/work',
+                                },
+                            }),
+                        );
+                    if (connectCount === 1) {
+                        expect(request.params['excelText']).toBe(true);
+                        respond();
+                        return;
+                    }
+                    expect(request.params['excelText']).toBe(
+                        capableAfterReconnect ? true : undefined,
+                    );
+                    writer.send(query('excel-completed'));
+                    writer.send(query('excel-in-flight'));
+                    acknowledge = respond;
+                    return;
+                }
+                if (request.method === 'environments.respond') {
+                    gateway.answers.push(request);
+                }
+                writer.send(
+                    JSON.stringify({ id: request.id, ok: true, result: { accepted: true } }),
+                );
+            };
+            client = await NexaClient.connect({ url: await keyed.url() });
+            const generations: AbortSignal[] = [];
+            let release: (() => void) | undefined;
+            const original: Promise<void> = new Promise<void>((resolve): void => {
+                release = resolve;
+            });
+            await using host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                client,
+                {
+                    name: 'Workbook',
+                    platform: 'linux',
+                    root: '/work',
+                    excelText: true,
+                    verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                },
+                {
+                    ...handlers(),
+                    excelText: async (
+                        _operation: AttachedEnvironmentExcelText,
+                        context: AttachedEnvironmentRequestContext,
+                    ): Promise<AttachedEnvironmentExcelTextResult> => {
+                        generations.push(context.signal);
+                        const generation: number = connectCount;
+                        if (generation === 1 && context.requestId === 'excel-in-flight') {
+                            await original;
+                        }
+                        return { ...workbookText, text: `Generation ${String(generation)}` };
+                    },
+                },
+                { key: 'trial-excel' },
+            );
+
+            try {
+                socket?.send(query('excel-completed'));
+                await expect.poll((): number => gateway.answers.length).toBe(1);
+                socket?.send(query('excel-in-flight'));
+                await expect.poll((): number => generations.length).toBe(2);
+                if (!capableAfterReconnect) {
+                    delete mutableFeatures.attachedExcelText;
+                }
+                socket?.close(1001, 'gateway restarting');
+                await expect
+                    .poll((): boolean => acknowledge !== undefined, { timeout: 3000 })
+                    .toBe(true);
+                expect(
+                    generations.slice(0, 2).every((signal: AbortSignal): boolean => signal.aborted),
+                ).toBe(true);
+                expect(generations.length).toBe(2);
+                expect(host.id).toBe('attached:kept');
+                acknowledge?.();
+                acknowledge = undefined;
+                await expect.poll((): number => gateway.answers.length).toBe(3);
+                expect(host.id).toBe(sameAttachment ? 'attached:kept' : 'attached:replacement');
+                const admitted: boolean = capableAfterReconnect && sameAttachment;
+                const answers: readonly Request[] = gateway.answers.slice(1);
+                expect(
+                    answers.map(
+                        (answer: Request): JsonValue | undefined => answer.params['result'],
+                    ),
+                ).toMatchObject(
+                    admitted
+                        ? [
+                              { ...workbookText, text: 'Generation 2' },
+                              { ...workbookText, text: 'Generation 2' },
+                          ]
+                        : [
+                              { kind: 'error', code: 'unsupported' },
+                              { kind: 'error', code: 'unsupported' },
+                          ],
+                );
+                expect(generations.length).toBe(admitted ? 4 : 2);
+            } finally {
+                acknowledge?.();
+                release?.();
+                await host.detach();
+            }
+            expect(gateway.answers.length).toBe(3);
+        },
+    );
+
     it('keeps its id across a reconnect, keeps serving, and answers a request sent again once, without running it twice', async (): Promise<void> => {
         const gateway: EnvironmentGateway = new EnvironmentGateway();
         peer = gateway;

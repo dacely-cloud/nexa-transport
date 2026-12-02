@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 import { Method } from 'nexa-protocol/gateway/Method.js';
+import type { HelloOk } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import type {
     AttachEnvironmentParams,
     AttachedEnvironment,
     AttachedEnvironmentErrorResult,
+    AttachedEnvironmentExcelText,
+    AttachedEnvironmentExcelTextResult,
     AttachedEnvironmentExec,
     AttachedEnvironmentExecResult,
     AttachedEnvironmentOperation,
@@ -58,6 +61,7 @@ export interface AttachedEnvironmentHostOptions<R = never> {
      * gateway restarts and replicas, the turns that use it keep running while the client
      * reconnects, and requests Nexa sends again after a reconnect are answered once: a request
      * still running is answered when it finishes, one already answered gets the same answer again.
+     * Excel text requests are scoped to one attachment and are read again if sent after reattachment.
      */
     readonly key?: string;
     /** Receives failures to answer a request or to attach again. */
@@ -78,10 +82,28 @@ export interface AttachedEnvironmentHostOptions<R = never> {
 /** Receives one validated request for an environment this client attached. */
 type RequestListener = (data: AttachedEnvironmentRequestData) => void;
 
+/** Dispatch target and its current opt-in to scoped workbook reads. */
+interface RequestOwner {
+    readonly listen: RequestListener;
+    readonly excelAvailable?: () => boolean;
+}
+
+/** A workbook read cannot carry output from a previous connection or attachment. */
+interface ExcelAttachment {
+    readonly greeting: HelloOk;
+    readonly abort: AbortController;
+    readonly serving: Set<string>;
+    readonly parentAvailable: (() => boolean) | undefined;
+    pending: Promise<AttachedEnvironment> | undefined;
+}
+
+/** Operations with the existing cross-connection answer behavior. */
+type OrdinaryOperation = Exclude<AttachedEnvironmentOperation, AttachedEnvironmentExcelText>;
+
 /** Routes `environment.request` events of one client to its hosts with a single subscription. */
 class AttachedEnvironmentDispatch {
     static readonly #clients: WeakMap<NexaClient, AttachedEnvironmentDispatch> = new WeakMap();
-    readonly #listeners: Map<string, RequestListener> = new Map();
+    readonly #listeners: Map<string, RequestOwner> = new Map();
     readonly #client: NexaClient;
     #unsubscribe: (() => void) | null = null;
 
@@ -100,14 +122,19 @@ class AttachedEnvironmentDispatch {
     }
 
     /** Routes requests for `id` to `listener`. */
-    public add(id: string, listener: RequestListener): void {
-        this.#listeners.set(id, listener);
+    public add(id: string, owner: RequestOwner): void {
+        this.#listeners.set(id, owner);
         this.#unsubscribe ??= this.#client.on(
             EventName.EnvironmentRequest,
             (data: AttachedEnvironmentRequestData): void => {
-                this.#listeners.get(data.environmentId)?.(data);
+                this.#listeners.get(data.environmentId)?.listen(data);
             },
         );
+    }
+
+    /** The source authority on this client, if it offers Excel. */
+    public excelOwner(id: string): (() => boolean) | undefined {
+        return this.#listeners.get(id)?.excelAvailable;
     }
 
     /** Stops routing requests for `id`; the last removal drops the subscription. */
@@ -152,6 +179,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     #replicas: AttachedEnvironmentReplicaService | null = null;
     #generation: AbortController = new AbortController();
     #unsubscribeReconnect: (() => void) | null = null;
+    #unsubscribeExcelClose: (() => void) | undefined;
+    #excel: ExcelAttachment | undefined;
     /** Requests being served, by request id, so one sent again is not run twice. */
     readonly #serving: Set<string> = new Set();
     /** The latest answers, by request id, for requests sent again after a reconnect. */
@@ -211,6 +240,15 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         );
     }
 
+    /** Whether the gateway accepts legacy Excel reads from a scoped attachment owner. */
+    public static excelTextSupported(client: NexaClient): boolean {
+        return (
+            AttachedEnvironmentHost.supported(client) &&
+            client.hello.features.attachedScopedExec === true &&
+            client.hello.features.attachedExcelText === true
+        );
+    }
+
     /**
      * Attaches an environment and starts answering its requests.
      *
@@ -229,11 +267,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             );
         }
         const { replicas: provider, ...serving } = options;
-        const { pdfText, pdfPage, ...base }: AttachEnvironmentParams = definition;
+        const { pdfText, pdfPage, excelText, ...base }: AttachEnvironmentParams = definition;
         const offered: AttachEnvironmentParams = {
             ...base,
             ...(pdfText === true && handlers.pdfText !== undefined ? { pdfText } : {}),
             ...(pdfPage === true && handlers.pdfPage !== undefined ? { pdfPage } : {}),
+            ...(excelText === true && handlers.excelText !== undefined ? { excelText } : {}),
         };
         const replication: AttachedEnvironmentReplication | undefined =
             provider !== undefined && AttachedEnvironmentHost.replicasSupported(client)
@@ -245,6 +284,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             replication,
             options.key,
         );
+        const greeting: HelloOk | undefined = params.excelText === true ? client.hello : undefined;
         const environment: AttachedEnvironment = await client.call(
             Method.EnvironmentsAttach,
             params,
@@ -257,6 +297,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             environment,
             params.verification,
         );
+        if (offered.excelText === true) {
+            if (greeting !== undefined && client.connected && client.hello === greeting) {
+                host.#beginExcel(greeting, undefined);
+            }
+            host.#unsubscribeExcelClose = client.onClose((): void => host.#endExcel());
+        }
         if (provider !== undefined && replication !== undefined) {
             host.#replicas = new AttachedEnvironmentReplicas<R>(
                 provider,
@@ -296,6 +342,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             verification,
             pdfText,
             pdfPage,
+            excelText,
             replication: _declared,
             replicaOf,
             key: _key,
@@ -320,6 +367,14 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 : {}),
             ...(pdfPage === true && verification !== undefined && this.pdfPageSupported(client)
                 ? { pdfPage }
+                : {}),
+            ...(excelText === true &&
+            verification !== undefined &&
+            this.excelTextSupported(client) &&
+            (replicaOf === undefined ||
+                (replicas &&
+                    AttachedEnvironmentDispatch.of(client).excelOwner(replicaOf)?.() === true))
+                ? { excelText }
                 : {}),
             ...(replication === undefined ? {} : { replication }),
             ...(replicas && replicaOf !== undefined ? { replicaOf } : {}),
@@ -366,6 +421,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         this.#lifetime.abort();
         this.#generation.abort();
         this.#unsubscribeReconnect?.();
+        this.#unsubscribeExcelClose?.();
+        this.#endExcel();
         AttachedEnvironmentDispatch.of(this.#client).remove(this.#environment.id);
         try {
             if (this.#client.connected) {
@@ -383,27 +440,37 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     }
 
     #listen(): void {
-        AttachedEnvironmentDispatch.of(this.#client).add(
-            this.#environment.id,
-            (data: AttachedEnvironmentRequestData): void => {
-                if (this.#serving.has(data.requestId)) {
+        AttachedEnvironmentDispatch.of(this.#client).add(this.#environment.id, {
+            ...(this.#definition.excelText === true
+                ? { excelAvailable: (): boolean => this.#excelAvailable(this.#excel) }
+                : {}),
+            listen: (data: AttachedEnvironmentRequestData): void => {
+                const operation: AttachedEnvironmentOperation = data.operation;
+                const work: Promise<void> | undefined =
+                    operation.kind === 'excel-text'
+                        ? this.#serveExcel(data, operation)
+                        : this.#ordinary(data.requestId, operation);
+                if (work === undefined) {
                     return;
                 }
-                const answered: AttachedEnvironmentResult | undefined = this.#answers.get(
-                    data.requestId,
-                );
-                const work: Promise<void> =
-                    answered === undefined
-                        ? this.#serve(data, this.#generation.signal)
-                        : this.#respond(data.requestId, answered, this.#generation.signal).then(
-                              (): void => undefined,
-                          );
                 this.#running.add(work);
                 void work.finally((): void => {
                     this.#running.delete(work);
                 });
             },
-        );
+        });
+    }
+
+    /** Keeps existing in-flight deduplication and cross-connection replies for ordinary operations. */
+    #ordinary(requestId: string, operation: OrdinaryOperation): Promise<void> | undefined {
+        if (this.#serving.has(requestId)) {
+            return undefined;
+        }
+        const answered: AttachedEnvironmentResult | undefined = this.#answers.get(requestId);
+        const signal: AbortSignal = this.#generation.signal;
+        return answered === undefined
+            ? this.#serve(requestId, operation, signal)
+            : this.#respond(requestId, answered, signal).then((): void => undefined);
     }
 
     async #reattach(): Promise<void> {
@@ -433,7 +500,18 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                     : undefined,
                 this.#options.key,
             );
-            this.#environment = await this.#client.call(Method.EnvironmentsAttach, params);
+            const greeting: HelloOk | undefined =
+                params.excelText === true ? this.#client.hello : undefined;
+            const attaching: Promise<AttachedEnvironment> = this.#client.call(
+                Method.EnvironmentsAttach,
+                params,
+            );
+            const excel: ExcelAttachment | undefined =
+                greeting === undefined ? undefined : this.#beginExcel(greeting, attaching);
+            this.#environment = await attaching;
+            if (excel !== undefined) {
+                excel.pending = undefined;
+            }
             this.#verification = params.verification;
         } catch (error: unknown) {
             this.#report(error);
@@ -456,20 +534,24 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     }
 
     /** Runs one request and answers it, unless the environment ended meanwhile. */
-    async #serve(data: AttachedEnvironmentRequestData, signal: AbortSignal): Promise<void> {
+    async #serve(
+        requestId: string,
+        operation: OrdinaryOperation,
+        signal: AbortSignal,
+    ): Promise<void> {
         const context: AttachedEnvironmentRequestContext = {
             signal,
             environment: this.#environment,
-            requestId: data.requestId,
+            requestId,
         };
         let result: AttachedEnvironmentResult;
-        this.#serving.add(data.requestId);
+        this.#serving.add(requestId);
         try {
-            result = await this.#run(data.operation, context);
+            result = await this.#run(operation, context);
         } catch (error: unknown) {
             result = AttachedEnvironmentHost.#error(error);
         } finally {
-            this.#serving.delete(data.requestId);
+            this.#serving.delete(requestId);
         }
         if (signal.aborted) {
             return;
@@ -478,11 +560,133 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             this.#options.maximumFrameBytes ?? this.#client.hello.policy.maxPayloadBytes;
         const fitted: AttachedEnvironmentResult = AttachedEnvironmentResults.fit(result, budget);
         if (this.#options.key !== undefined && result.kind !== 'replica') {
-            this.#remember(data.requestId, fitted);
+            this.#remember(requestId, fitted);
         }
-        const accepted: boolean = await this.#respond(data.requestId, fitted, signal);
+        const accepted: boolean = await this.#respond(requestId, fitted, signal);
         if (!accepted && result.kind === 'replica') {
             await this.#discardUnclaimed(result.environment.id);
+        }
+    }
+
+    /** Starts scoped reads for one exact gateway greeting and attach request. */
+    #beginExcel(
+        greeting: HelloOk,
+        pending: Promise<AttachedEnvironment> | undefined,
+    ): ExcelAttachment | undefined {
+        this.#endExcel();
+        const parent: string | undefined = this.#definition.replicaOf;
+        const parentAvailable: (() => boolean) | undefined =
+            parent === undefined
+                ? undefined
+                : AttachedEnvironmentDispatch.of(this.#client).excelOwner(parent);
+        if (parent !== undefined && parentAvailable === undefined) {
+            return undefined;
+        }
+        const attachment: ExcelAttachment = {
+            greeting,
+            abort: new AbortController(),
+            serving: new Set(),
+            parentAvailable,
+            pending,
+        };
+        this.#excel = attachment;
+        return attachment;
+    }
+
+    #endExcel(): void {
+        const attachment: ExcelAttachment | undefined = this.#excel;
+        this.#excel = undefined;
+        attachment?.abort.abort();
+    }
+
+    /** Requires a successful attach and, for a replica, a still-authorized parent. */
+    #excelAvailable(attachment: ExcelAttachment | undefined): boolean {
+        return (
+            attachment !== undefined &&
+            this.#excel === attachment &&
+            !attachment.abort.signal.aborted &&
+            attachment.pending === undefined &&
+            this.#client.connected &&
+            this.#client.hello === attachment.greeting &&
+            (attachment.parentAvailable === undefined || attachment.parentAvailable())
+        );
+    }
+
+    /** Decodes afresh under the current attachment and never caches workbook text across a reconnect. */
+    async #serveExcel(
+        data: AttachedEnvironmentRequestData,
+        operation: AttachedEnvironmentExcelText,
+    ): Promise<void> {
+        const { requestId, environmentId }: AttachedEnvironmentRequestData = data;
+        const attachment: ExcelAttachment | undefined = this.#excel;
+        if (attachment?.serving.has(requestId) === true) {
+            return;
+        }
+        attachment?.serving.add(requestId);
+        const signal: AbortSignal = attachment?.abort.signal ?? this.#generation.signal;
+        let result: AttachedEnvironmentResult;
+        try {
+            if (attachment?.pending !== undefined) {
+                await attachment.pending;
+            }
+            if (
+                !this.#excelAvailable(attachment) ||
+                environmentId !== this.#environment.id ||
+                this.#handlers.excelText === undefined
+            ) {
+                throw new AttachedEnvironmentFailure(
+                    'unsupported',
+                    'This environment does not offer Excel text extraction',
+                );
+            }
+            const decoded: AttachedEnvironmentExcelTextResult = await this.#handlers.excelText(
+                operation,
+                {
+                    signal,
+                    environment: this.#environment,
+                    requestId,
+                },
+            );
+            if (!this.#excelAvailable(attachment)) {
+                throw new AttachedEnvironmentFailure(
+                    'unavailable',
+                    'The scoped workbook attachment ended',
+                );
+            }
+            if (
+                !Number.isSafeInteger(decoded.sheets) ||
+                decoded.sheets < 1 ||
+                decoded.sheets > operation.maxSheets
+            ) {
+                throw new AttachedEnvironmentFailure(
+                    'failed',
+                    'The Excel text receipt exceeds the requested sheet bounds',
+                );
+            }
+            if (
+                decoded.kind !== 'excel-text' ||
+                typeof decoded.text !== 'string' ||
+                typeof decoded.truncated !== 'boolean' ||
+                typeof decoded.includesNumericCaches !== 'boolean'
+            ) {
+                throw new AttachedEnvironmentFailure('failed', 'The Excel text receipt is invalid');
+            }
+            result = {
+                kind: 'excel-text',
+                text: decoded.text,
+                sheets: decoded.sheets,
+                truncated: decoded.truncated,
+                includesNumericCaches: decoded.includesNumericCaches,
+            };
+        } catch (error: unknown) {
+            result = AttachedEnvironmentHost.#error(error);
+        } finally {
+            attachment?.serving.delete(requestId);
+        }
+        if (!signal.aborted && this.#client.connected) {
+            const budget: number =
+                this.#options.maximumFrameBytes ?? this.#client.hello.policy.maxPayloadBytes;
+            await this.#respond(requestId, AttachedEnvironmentResults.fit(result, budget), signal);
         }
     }
 
@@ -535,7 +739,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     }
 
     #run(
-        operation: AttachedEnvironmentOperation,
+        operation: OrdinaryOperation,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentResult> {
         switch (operation.kind) {

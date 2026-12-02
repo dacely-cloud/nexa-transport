@@ -4,6 +4,8 @@
 import type {
     AttachedEnvironment,
     AttachedEnvironmentDoneResult,
+    AttachedEnvironmentExcelText,
+    AttachedEnvironmentExcelTextResult,
     AttachedEnvironmentExec,
     AttachedEnvironmentExecResult,
     AttachedEnvironmentList,
@@ -62,6 +64,11 @@ export interface AttachedEnvironmentHandlers {
         operation: AttachedEnvironmentPdfPage,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentPdfPageResult>;
+    /** Reads an authorized legacy workbook and joins its isolated decoder before returning text. */
+    excelText?(
+        operation: AttachedEnvironmentExcelText,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentExcelTextResult>;
     /** Writes a whole file. */
     write(
         operation: AttachedEnvironmentWrite,

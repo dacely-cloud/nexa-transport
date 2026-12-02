@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 import {
+    AttachedEnvironmentExcelTextLimit,
     type AttachedEnvironmentExecResult,
     AttachedEnvironmentPdfPageLimit,
     type AttachedEnvironmentResult,
@@ -54,6 +55,13 @@ export class AttachedEnvironmentResults {
                     AttachedEnvironmentResults.#bytes(JSON.stringify(result)) > budget
                     ? AttachedEnvironmentResults.#tooLarge(
                           'The PDF text receipt exceeds the attachment response limit',
+                      )
+                    : result;
+            case 'excel-text':
+                return result.text.length > AttachedEnvironmentExcelTextLimit.TextChars ||
+                    AttachedEnvironmentResults.#bytes(JSON.stringify(result)) > budget
+                    ? AttachedEnvironmentResults.#tooLarge(
+                          'The Excel text receipt exceeds the attachment response limit',
                       )
                     : result;
             case 'list':
