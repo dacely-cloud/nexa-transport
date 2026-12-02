@@ -18,6 +18,7 @@ import {
     type AttachedEnvironmentResult,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
+import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import {
     environmentsAttachParams,
     environmentsRespondParams,
@@ -46,6 +47,8 @@ class EnvironmentGateway {
     public readonly detached: string[] = [];
     /** Whether `environments.respond` answers accepted; false plays a cancelled request. */
     public accept: boolean = true;
+    /** A gateway RPC error while keeping the connection open. */
+    public responseError: WireError | undefined;
     #socket: WebSocket | undefined;
     #next: number = 0;
     readonly #waiters: Map<string, (result: JsonValue) => void> = new Map();
@@ -89,8 +92,13 @@ class EnvironmentGateway {
             }
             if (request.method === 'environments.respond') {
                 this.answers.push(request);
+                const error: WireError | undefined = this.responseError;
                 socket.send(
-                    JSON.stringify({ id: request.id, ok: true, result: { accepted: this.accept } }),
+                    JSON.stringify(
+                        error === undefined
+                            ? { id: request.id, ok: true, result: { accepted: this.accept } }
+                            : { id: request.id, ok: false, error },
+                    ),
                 );
                 const requestId: string = String(request.params['requestId']);
                 const result: JsonValue | undefined = request.params['result'];
@@ -189,6 +197,13 @@ const workbookText: AttachedEnvironmentExcelTextResult = {
     truncated: false,
     includesNumericCaches: true,
 };
+
+const WorkbookObserver = {
+    Throws: 'throws',
+    Rejects: 'rejects',
+    Observes: 'observes',
+} as const;
+type WorkbookObserver = (typeof WorkbookObserver)[keyof typeof WorkbookObserver];
 
 describe('attached workbook wire contract', (): void => {
     it('validates the optional flag, exact request fields and bounded results', (): void => {
@@ -348,6 +363,79 @@ describe('attached workbook wire contract', (): void => {
             AttachedEnvironmentResults.fit({ ...workbookText, text: '🚉'.repeat(200) }, 1300),
         ).toMatchObject({ kind: 'error', code: 'failed' });
     });
+
+    it.each(Object.values(WorkbookObserver))(
+        'settles a rejected workbook response once when its reporter %s',
+        async (reporter: WorkbookObserver): Promise<void> => {
+            const connected: NexaClient = await connect(true, false, false, false, true);
+            const gateway: EnvironmentGateway | undefined = peer;
+            if (gateway === undefined) {
+                throw new Error('Missing connected workbook gateway fixture');
+            }
+            const reports: Error[] = [];
+            const failure: WireError = {
+                code: 'not-found',
+                message: 'Workbook request expired',
+                retryable: false,
+            };
+            gateway.responseError = failure;
+            await using host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                {
+                    name: 'Workbook',
+                    platform: 'linux',
+                    root: '/work',
+                    excelText: true,
+                    verification: AttachedEnvironmentVerification.ProcessTreeV1,
+                },
+                {
+                    ...handlers(),
+                    excelText: (): Promise<AttachedEnvironmentExcelTextResult> =>
+                        Promise.resolve(workbookText),
+                },
+                {
+                    onError: (error: Error): undefined | Promise<never> => {
+                        reports.push(error);
+                        if (reporter === WorkbookObserver.Throws) {
+                            throw new Error('Observer failed');
+                        }
+                        if (reporter === WorkbookObserver.Rejects) {
+                            return Promise.reject(new Error('Observer rejected'));
+                        }
+                        return undefined;
+                    },
+                },
+            );
+            expect(
+                await gateway.ask({
+                    environmentId: host.id,
+                    requestId: 'excel-expired',
+                    operation: workbookOperation,
+                }),
+            ).toEqual(workbookText);
+            await expect.poll((): number => host.active).toBe(0);
+            expect(reports).toMatchObject([
+                { code: 'remote', message: failure.message, remote: failure },
+            ]);
+            expect(connected.connected).toBe(true);
+
+            gateway.responseError = undefined;
+            expect(
+                await gateway.ask({
+                    environmentId: host.id,
+                    requestId: 'excel-recovered',
+                    operation: workbookOperation,
+                }),
+            ).toEqual(workbookText);
+            await expect.poll((): number => host.active).toBe(0);
+            expect(
+                gateway.answers.map(
+                    (answer: Request): JsonValue | undefined => answer.params['requestId'],
+                ),
+            ).toEqual(['excel-expired', 'excel-recovered']);
+            expect(reports).toHaveLength(1);
+        },
+    );
 });
 
 describe('environment.request events', (): void => {

@@ -822,8 +822,18 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return result;
     }
 
+    /** Reports a failure once and contains errors from the owner's observer. */
     #report(error: unknown): void {
-        this.#options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        if (this.#options.onError === undefined) {
+            return;
+        }
+        try {
+            void Promise.resolve(
+                this.#options.onError(error instanceof Error ? error : new Error(String(error))),
+            ).catch((): void => undefined);
+        } catch {
+            /** Error observers cannot change the operation's settlement. */
+        }
     }
 
     static #error(error: unknown): AttachedEnvironmentErrorResult {
