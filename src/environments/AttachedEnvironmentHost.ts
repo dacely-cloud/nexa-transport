@@ -329,8 +329,9 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     }
 
     /**
-     * The attach request: scoped execution only when negotiated, replication only from a provider
-     * and `replicaOf` only when the gateway serves replicas.
+     * The attach request: scoped execution only when negotiated, replication only from a provider,
+     * `replicaOf` only when the gateway serves replicas, and declared roots and exclusions only
+     * when it serves them. A gateway without them keeps its file tools at `root`.
      */
     static #attachParams(
         client: NexaClient,
@@ -346,11 +347,16 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             replication: _declared,
             replicaOf,
             key: _key,
+            roots,
+            excluded,
             ...base
         }: AttachEnvironmentParams = definition;
         const replicas: boolean = client.hello.features.attachedReplicas === true;
+        const declared: boolean = client.hello.features.attachedRoots === true;
         return {
             ...base,
+            ...(roots !== undefined && declared ? { roots } : {}),
+            ...(excluded !== undefined && roots !== undefined && declared ? { excluded } : {}),
             ...(key !== undefined &&
             replicaOf === undefined &&
             client.hello.features.attachedEnvironmentKeys === true

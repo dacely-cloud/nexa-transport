@@ -59,6 +59,7 @@ class EnvironmentGateway {
         pdfText: boolean = false,
         pdfPage: boolean = false,
         excelText: boolean = false,
+        roots: boolean = false,
     ) {
         this.gateway = new TestGateway({
             ...hello,
@@ -70,6 +71,7 @@ class EnvironmentGateway {
                 ...(pdfText ? { attachedPdfText: true } : {}),
                 ...(pdfPage ? { attachedPdfPage: true } : {}),
                 ...(excelText ? { attachedExcelText: true } : {}),
+                ...(roots ? { attachedRoots: true } : {}),
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -178,8 +180,9 @@ async function connect(
     pdfText: boolean = false,
     pdfPage: boolean = false,
     excelText: boolean = false,
+    roots: boolean = false,
 ): Promise<NexaClient> {
-    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage, excelText);
+    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage, excelText, roots);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
@@ -547,6 +550,33 @@ describe('AttachedEnvironmentHost', (): void => {
         await host.detach();
         expect(peer?.detached).toEqual(['attached:test-1']);
     });
+
+    it.each([false, true])(
+        'declares roots and excluded paths only to a gateway that serves them (%s)',
+        async (served: boolean): Promise<void> => {
+            const connected: NexaClient = await connect(false, false, false, false, false, served);
+            const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                {
+                    name: 'Task container',
+                    platform: 'linux',
+                    root: '/workspace',
+                    roots: [{ path: '/', access: 'read-write' }],
+                    excluded: ['/logs/verifier'],
+                },
+                handlers(),
+            );
+            const params: Request['params'] | undefined = peer?.attachments[0]?.params;
+            if (served) {
+                expect(params?.['roots']).toEqual([{ path: '/', access: 'read-write' }]);
+                expect(params?.['excluded']).toEqual(['/logs/verifier']);
+            } else {
+                expect(params).not.toHaveProperty('roots');
+                expect(params).not.toHaveProperty('excluded');
+            }
+            await host.detach();
+        },
+    );
 
     it.each([false, true])(
         'sends scoped capability and cleanup only within a negotiated attachment (%s)',
