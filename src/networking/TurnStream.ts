@@ -101,15 +101,11 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
                 this.#receive(event);
             });
             this.#unclose = client.onClose((error: Error): void => {
-                this.#recovery?.abort();
-                if (options.resumable !== true || !client.reconnecting) {
-                    this.#end(error);
-                }
+                this.#connectionClosed(error);
             });
-            if (options.resumable === true) {
+            if (this.#resumable) {
                 this.#unreconnect = client.onReconnect((): void => {
-                    this.#reconnected = true;
-                    void this.#restore(client);
+                    this.#connectionRestored();
                 });
             }
             if (duration !== null) {
@@ -267,6 +263,28 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
             if (signal?.aborted !== true && isConversationUnavailable(error)) {
                 this.#loseConversation(conversationUnavailable(error));
             }
+        }
+    }
+
+    /**
+     * Ends the stream when its connection closes, unless a resumable stream's client is
+     * reconnecting. Reads the connection from the stream rather than from a constructor closure,
+     * so the closures the stream keeps (its abort handler) never retain a disposed client.
+     */
+    #connectionClosed(error: Error): void {
+        this.#recovery?.abort();
+        const client: ClientConnection | undefined = this.#client;
+        if (!this.#resumable || client === undefined || !client.reconnecting) {
+            this.#end(error);
+        }
+    }
+
+    /** Reconciles a resumable stream after its client restored the connection. */
+    #connectionRestored(): void {
+        this.#reconnected = true;
+        const client: ClientConnection | undefined = this.#client;
+        if (client !== undefined) {
+            void this.#restore(client);
         }
     }
 
