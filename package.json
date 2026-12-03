@@ -111,7 +111,7 @@
     "dependencies": {
         "meshoptimizer": "^1.3.0",
         "nerva-connector-protocol": "https://codeload.github.com/dacely-cloud/nerva-connector-protocol/tar.gz/163dd4829d163cff0050c1f9b3a3228ce015b8e9",
-        "nexa-protocol": "https://codeload.github.com/dacely-cloud/nexa-protocol/tar.gz/76ce259dcd236589f84a39bb53aaae8fc0ed4a79"
+        "nexa-protocol": "https://codeload.github.com/dacely-cloud/nexa-protocol/tar.gz/4117d0d97a13ec39bdf6662a11d368c7b668311a"
     },
     "madge": {
         "baseDir": ".",
