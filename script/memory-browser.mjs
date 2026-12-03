@@ -105,16 +105,15 @@ try {
         const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
         sessions.push(sessionId);
         await cdp.send('Runtime.enable', {}, sessionId);
-        for (let attempt = 0; attempt < 100; attempt++) {
-            if (
-                await cdp.evaluate(
-                    sessionId,
-                    `location.origin === ${JSON.stringify(peer.httpUrl)} && document.readyState === 'complete'`,
-                )
-            )
-                break;
-            await delay(20);
+        let loaded = false;
+        for (let attempt = 0; attempt < 1500 && !loaded; attempt++) {
+            loaded = await cdp.evaluate(
+                sessionId,
+                `location.origin === ${JSON.stringify(peer.httpUrl)} && document.readyState === 'complete'`,
+            );
+            if (!loaded) await delay(20);
         }
+        assert.ok(loaded, 'The test page did not load in Chrome');
         await cdp.evaluate(
             sessionId,
             `import(${JSON.stringify(peer.httpUrl + '/script/memory-scenario.mjs')}).then(async m => { globalThis.scenario = await m.createScenario(${JSON.stringify(peer.url)}); })`,

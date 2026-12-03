@@ -19,7 +19,8 @@ try {
     const protocol = manifest.dependencies?.['nexa-protocol'];
     if (typeof protocol !== 'string') throw new Error('Missing pinned nexa-protocol dependency');
     const connectorProtocol = manifest.dependencies?.['nerva-connector-protocol'];
-    if (typeof connectorProtocol !== 'string') throw new Error('Missing pinned nerva-connector-protocol dependency');
+    if (typeof connectorProtocol !== 'string')
+        throw new Error('Missing pinned nerva-connector-protocol dependency');
     execFileSync(
         'npm',
         [

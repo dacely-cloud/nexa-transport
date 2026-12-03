@@ -13,14 +13,30 @@ export const answer = {
     conversationId: null,
     sessionKey: 'test::main',
 };
+/**
+ * The browser resolves the SDK's protocol imports through an import map to the installed
+ * packages' builds, the same files a bundler would include.
+ */
+const importMap = JSON.stringify({
+    imports: {
+        'nexa-protocol/': '/node_modules/nexa-protocol/dist/',
+        'nerva-connector-protocol/': '/node_modules/nerva-connector-protocol/dist/',
+    },
+});
+/** Built SDK modules (including chunks), the protocol packages' builds and the scenario. */
+const servable =
+    /^\/(?:dist|node_modules\/(?:nexa-protocol|nerva-connector-protocol)\/dist)\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.js$/;
 export async function createPeer() {
     const http = createServer(async (request, response) => {
         const path = new URL(request.url, 'http://localhost').pathname;
         if (path === '/') {
-            response.end('<!doctype html><title>SDK memory test</title>');
+            response.setHeader('Content-Type', 'text/html');
+            response.end(
+                `<!doctype html><title>SDK memory test</title><script type="importmap">${importMap}</script>`,
+            );
             return;
         }
-        if (!/^\/dist\/[\w.-]+\.js$/.test(path) && path !== '/script/memory-scenario.mjs') {
+        if (!servable.test(path) && path !== '/script/memory-scenario.mjs') {
             response.writeHead(404).end();
             return;
         }
