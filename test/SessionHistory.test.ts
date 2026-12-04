@@ -330,3 +330,91 @@ it('cancels queued history pages and can reopen the same conversation on the sam
     gateway.handler = reply;
     expect(await connected.readHistory('saved')).toEqual([record]);
 });
+
+const savedWatcher = {
+    id: 'ccf20382-420f-4cc0-adb8-2bc780b0f4c0',
+    taskId: '7215a9a6-8d61-47c8-bf36-68d3cd1a0aaa',
+    builder: 'saved-builder',
+} as const;
+
+it('skips the identity read on earlier gateways', async (): Promise<void> => {
+    gateway = new TestGateway({
+        ...hello,
+        features: { ...hello.features, methods: ['sessions.transcript'] },
+    });
+    client = await NexaClient.connect({ url: await gateway.url() });
+    expect(await client.readWatcherParticipants('owned', [savedWatcher])).toEqual([]);
+    expect(gateway.requests.map((request: Request): string => request.method)).toEqual(['connect']);
+});
+
+it('pins both snapshot boundaries while batching remaining owned watcher ticks', async (): Promise<void> => {
+    gateway = new TestGateway();
+    const expired = { ...savedWatcher, id: '3dde696f-ff8e-4dc4-a8e6-b563984fda2f' };
+    const row = {
+        ...savedWatcher,
+        watcherModel: 'Athena',
+        watcherProvider: 'nerva',
+        watcherModelId: 'athena',
+    };
+    gateway.handler = (socket: WebSocket, request: Request): void => {
+        const first: boolean = request.params['cursor'] === undefined;
+        expect(request.params['ticks']).toEqual(first ? [savedWatcher, expired] : [savedWatcher]);
+        if (!first) {
+            expect(request.params).toMatchObject({
+                cursor: '2097152',
+                endCursor: '3000000',
+                sourceEndCursor: '5200000',
+            });
+        }
+        const result = {
+            endCursor: '3000000',
+            sourceEndCursor: '5200000',
+            participants: first ? [] : [row],
+            checkedIds: first ? [expired.id] : [savedWatcher.id],
+            ...(first ? { nextCursor: '2097152' } : {}),
+        };
+        socket.send(JSON.stringify({ id: request.id, ok: true, result }));
+    };
+    client = await NexaClient.connect({ url: await gateway.url() });
+    expect(await client.readWatcherParticipants('owned', [savedWatcher, expired])).toEqual([row]);
+    expect(gateway.requests).toHaveLength(3);
+    await expect(
+        client.readWatcherParticipants('owned', [savedWatcher, savedWatcher]),
+    ).rejects.toThrow('Duplicate watcher');
+    await expect(
+        client.readWatcherParticipants(
+            'owned',
+            Array.from({ length: 65 }, () => savedWatcher),
+        ),
+    ).rejects.toThrow('Too many');
+});
+
+it.each(['builder', 'duplicates', 'continuation', 'unchecked'])(
+    'rejects unexpected watcher %s at the response boundary',
+    async (invalid: string): Promise<void> => {
+        gateway = new TestGateway();
+        gateway.handler = (socket: WebSocket, request: Request): void => {
+            const row = {
+                ...savedWatcher,
+                builder: invalid === 'builder' ? 'another-builder' : savedWatcher.builder,
+            };
+            socket.send(
+                JSON.stringify({
+                    id: request.id,
+                    ok: true,
+                    result: {
+                        participants: invalid === 'duplicates' ? [row, row] : [row],
+                        checkedIds: invalid === 'unchecked' ? [] : [row.id],
+                        endCursor: '200',
+                        sourceEndCursor: '300',
+                        ...(invalid === 'continuation' ? { nextCursor: '0' } : {}),
+                    },
+                }),
+            );
+        };
+        client = await NexaClient.connect({ url: await gateway.url() });
+        await expect(client.readWatcherParticipants('owned', [savedWatcher])).rejects.toThrow(
+            /watcher/i,
+        );
+    },
+);

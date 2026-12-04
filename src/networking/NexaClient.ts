@@ -1,3 +1,8 @@
+import type {
+    SessionWatcherParticipant,
+    SessionWatcherParticipantsPage,
+    SessionWatcherTick,
+} from 'nexa-protocol/gateway/HistoryTypes.js';
 import type { ClientConnection } from './ClientConnection.js';
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
@@ -227,6 +232,82 @@ export class NexaClient implements ClientConnection {
             signal,
         );
     }
+    /** Restores historical watcher identities in one owned chat. Each immutable window checks at most 64 exact ticks. */
+    public async readWatcherParticipants(
+        id: string,
+        ticks: readonly SessionWatcherTick[],
+        signal?: AbortSignal,
+    ): Promise<readonly SessionWatcherParticipant[]> {
+        if (ticks.length > 64) {
+            throw new RangeError('Too many watcher identities');
+        }
+        if (
+            ticks.length === 0 ||
+            !this.hello.features.methods.includes(Method.SessionsWatcherParticipants)
+        ) {
+            return [];
+        }
+        const remaining: Map<string, SessionWatcherTick> = new Map(
+            ticks.map((tick: SessionWatcherTick) => [tick.id, tick]),
+        );
+        if (remaining.size !== ticks.length) {
+            throw new RangeError('Duplicate watcher identities');
+        }
+        const participants: SessionWatcherParticipant[] = [];
+        let cursor: string | undefined;
+        let endCursor: string | undefined;
+        let sourceEndCursor: string | undefined;
+        do {
+            signal?.throwIfAborted();
+            const page: SessionWatcherParticipantsPage = await this.call(
+                Method.SessionsWatcherParticipants,
+                {
+                    id,
+                    ticks: Array.from(remaining.values()),
+                    ...(cursor === undefined ||
+                    endCursor === undefined ||
+                    sourceEndCursor === undefined
+                        ? {}
+                        : { cursor, endCursor, sourceEndCursor }),
+                },
+                signal === undefined ? {} : { signal },
+            );
+            if (
+                (endCursor !== undefined &&
+                    (page.endCursor !== endCursor || page.sourceEndCursor !== sourceEndCursor)) ||
+                (page.nextCursor !== undefined &&
+                    (BigInt(page.nextCursor) <= BigInt(cursor ?? '0') ||
+                        BigInt(page.nextCursor) >= BigInt(page.endCursor)))
+            ) {
+                throw new Error('Invalid watcher history continuation');
+            }
+            const returned: Set<string> = new Set();
+            for (const entry of page.participants) {
+                const tick: SessionWatcherTick | undefined = remaining.get(entry.id);
+                if (
+                    tick === undefined ||
+                    returned.has(entry.id) ||
+                    tick.taskId !== entry.taskId ||
+                    tick.builder !== entry.builder ||
+                    !page.checkedIds.includes(entry.id)
+                ) {
+                    throw new Error('Unexpected watcher identity');
+                }
+                returned.add(entry.id);
+                participants.push(entry);
+            }
+            for (const checked of page.checkedIds) {
+                if (!remaining.delete(checked)) {
+                    throw new Error('Unexpected checked watcher identity');
+                }
+            }
+            endCursor = page.endCursor;
+            sourceEndCursor = page.sourceEndCursor;
+            cursor = page.nextCursor;
+        } while (cursor !== undefined && remaining.size > 0);
+        return participants;
+    }
+
     /** Restores original archived bytes through the account-scoped gateway. */
     public downloadSessionFile(
         id: string,
