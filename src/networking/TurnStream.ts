@@ -5,7 +5,11 @@ import type {
     TurnEndData,
     WireTurnEvent,
 } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
-import type { StreamAccepted, StreamParams } from 'nexa-protocol/gateway/ProtocolTypes.js';
+import type {
+    SteerParams,
+    StreamAccepted,
+    StreamParams,
+} from 'nexa-protocol/gateway/ProtocolTypes.js';
 import * as validators from 'nexa-protocol/schema/Validators.js';
 import { EventStream } from './EventStream.js';
 import { ClientResources } from './ClientResources.js';
@@ -136,8 +140,11 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         return this.#accepted;
     }
     /** Adds a correction to this active run without starting or cancelling a turn. */
-    public async steer(message: string): Promise<boolean> {
-        if (!message.trim() || message.length > 16_384) {
+    public async steer(
+        message: string,
+        options: Pick<SteerParams, 'target' | 'images'> = {},
+    ): Promise<boolean> {
+        if ((!message.trim() && !options.images?.length) || message.length > 16_384) {
             throw new RangeError('Invalid steering message');
         }
         if (this.#ended) {
@@ -147,11 +154,22 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         if (this.#ended || this.#client === undefined) {
             return false;
         }
+        if (
+            options.target !== undefined &&
+            this.#client.hello.features.addressedSteering !== true
+        ) {
+            return false;
+        }
+        if (options.images?.length && this.#client.hello.features.steeringImages !== true) {
+            return false;
+        }
         const result: ResultOf<typeof Method.AgentSteer> = await this.#client.call(
             Method.AgentSteer,
             {
                 runId: accepted.runId,
                 message,
+                ...(options.target === undefined ? {} : { target: options.target }),
+                ...(options.images?.length ? { images: options.images } : {}),
             },
         );
         return result.accepted;

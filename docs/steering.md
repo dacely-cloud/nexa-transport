@@ -18,7 +18,9 @@ unsupported runtime, or exhausted steering allowance). RPC failures reject the
 promise. Keep the user's draft until acceptance; do not retry an uncertain request
 automatically.
 
-Steering is text-only, limited to 16,384 characters per message and 32 messages /
+For gateways advertising `addressedSteering`, pass `{ target: { agentId } }` as the second argument to reach the selected worker. A live question supplies its own `runId`, `agentId` (for a worker), and `questionId`. Send the answer to that run with the question and agent IDs. A stale question or unavailable worker returns `false`. An older gateway cannot receive addressed input.
+
+Steering text is limited to 16,384 characters per message and 32 messages /
 65,536 characters per turn. It neither cancels the stream nor starts a second turn.
 `cancel()` still stops the run. To request independent work after it finishes,
 start another stream after awaiting `turn.result`.

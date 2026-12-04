@@ -933,41 +933,63 @@ it('manual close cancels a scheduled reconnect', async (): Promise<void> => {
     expect(connected.reconnecting).toBe(false);
 });
 
-it('steers the server run without starting another stream and rejects completed handles', async () => {
-    const connected = await connect();
-    if (gateway === undefined) {
-        throw new Error('No peer');
-    }
-    gateway.handler = (socket: WebSocket, request: Request): void => {
-        if (request.method === 'agent.stream') {
-            socket.send(
-                JSON.stringify({
-                    id: request.id,
-                    ok: true,
-                    result: { streamId: request.params['streamId'], runId: 'owned-run' },
-                }),
-            );
-        } else {
-            socket.send(
-                JSON.stringify({
-                    id: request.id,
-                    ok: true,
-                    result: request.method === 'agent.steer' ? { accepted: true } : { ok: true },
-                }),
-            );
+it.each([true, false])(
+    'steers the original run and preserves the recipient (addressed gateway=%s)',
+    async (supported: boolean): Promise<void> => {
+        gateway = new TestGateway({
+            ...hello,
+            features: { ...hello.features, ...(supported ? { addressedSteering: true } : {}) },
+        });
+        client = await NexaClient.connect({ url: await gateway.url(), requestTimeoutMs: 250 });
+        const connected: NexaClient = client;
+        if (gateway === undefined) {
+            throw new Error('No peer');
         }
-    };
-    const turn = connected.stream({ message: 'Start' });
-    expect(await turn.steer('Use blue')).toBe(true);
-    expect(gateway.requests.at(-1)).toMatchObject({
-        method: 'agent.steer',
-        params: { runId: 'owned-run', message: 'Use blue' },
-    });
-    expect(gateway.requests.filter((request) => request.method === 'agent.stream')).toHaveLength(1);
-    await expect(turn.steer(' ')).rejects.toThrow();
-    await turn.cancel();
-    expect(await turn.steer('Late')).toBe(false);
-});
+        gateway.handler = (socket: WebSocket, request: Request): void => {
+            if (request.method === 'agent.stream') {
+                socket.send(
+                    JSON.stringify({
+                        id: request.id,
+                        ok: true,
+                        result: { streamId: request.params['streamId'], runId: 'owned-run' },
+                    }),
+                );
+            } else {
+                socket.send(
+                    JSON.stringify({
+                        id: request.id,
+                        ok: true,
+                        result:
+                            request.method === 'agent.steer' ? { accepted: true } : { ok: true },
+                    }),
+                );
+            }
+        };
+        const turn = connected.stream({ message: 'Start' });
+        expect(await turn.steer('Use blue')).toBe(true);
+        expect(gateway.requests.at(-1)).toMatchObject({
+            method: 'agent.steer',
+            params: { runId: 'owned-run', message: 'Use blue' },
+        });
+        expect(
+            gateway.requests.filter((request) => request.method === 'agent.stream'),
+        ).toHaveLength(1);
+        const target = { agentId: 'worker-A', questionId: 'question-1' };
+        const before: number = gateway.requests.length;
+        expect(await turn.steer('answer', { target })).toBe(supported);
+        if (supported) {
+            expect(gateway.requests.at(-1)).toMatchObject({
+                method: 'agent.steer',
+                params: { runId: 'owned-run', message: 'answer', target },
+            });
+        } else {
+            expect(gateway.requests.length).toBe(before);
+        }
+        await expect(turn.steer(' ')).rejects.toThrow();
+        await turn.cancel();
+        expect(await turn.steer('Late')).toBe(false);
+    },
+);
 
 it('follows a resumable turn’s conversation, so a run continued through another connection still reaches it', async () => {
     const connected = await connect();
