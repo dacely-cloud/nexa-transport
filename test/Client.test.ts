@@ -933,12 +933,20 @@ it('manual close cancels a scheduled reconnect', async (): Promise<void> => {
     expect(connected.reconnecting).toBe(false);
 });
 
-it.each([true, false])(
-    'steers the original run and preserves the recipient (addressed gateway=%s)',
-    async (supported: boolean): Promise<void> => {
+it.each([
+    [true, true],
+    [true, false],
+    [false, false],
+])(
+    'steers the original run and preserves the recipient (addressed gateway=%s, lead guidance=%s)',
+    async (supported: boolean, leadGuidance: boolean): Promise<void> => {
         gateway = new TestGateway({
             ...hello,
-            features: { ...hello.features, ...(supported ? { addressedSteering: true } : {}) },
+            features: {
+                ...hello.features,
+                ...(supported ? { addressedSteering: true } : {}),
+                ...(leadGuidance ? { leadGuidance: true } : {}),
+            },
         });
         client = await NexaClient.connect({ url: await gateway.url(), requestTimeoutMs: 250 });
         const connected: NexaClient = client;
@@ -985,6 +993,14 @@ it.each([true, false])(
         } else {
             expect(gateway.requests.length).toBe(before);
         }
+        const requestCount: number = gateway.requests.length;
+        expect(await turn.steer('Lead guidance', { target: {} })).toBe(leadGuidance);
+        if (leadGuidance) {
+            expect(gateway.requests.at(-1)).toMatchObject({
+                method: 'agent.steer',
+                params: { runId: 'owned-run', message: 'Lead guidance', target: {} },
+            });
+        } else expect(gateway.requests).toHaveLength(requestCount);
         await expect(turn.steer(' ')).rejects.toThrow();
         await turn.cancel();
         expect(await turn.steer('Late')).toBe(false);

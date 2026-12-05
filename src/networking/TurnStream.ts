@@ -156,7 +156,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         }
         if (
             options.target !== undefined &&
-            this.#client.hello.features.addressedSteering !== true
+            (this.#client.hello.features.addressedSteering !== true ||
+                (options.target.agentId === undefined &&
+                    options.target.questionId === undefined &&
+                    this.#client.hello.features.leadGuidance !== true))
         ) {
             return false;
         }
