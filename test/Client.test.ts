@@ -5,6 +5,7 @@ import type {
     ConversationRetryParams,
     ConversationRetryResult,
 } from 'nexa-protocol/gateway/ConversationTypes.js';
+import type { MaestroModelRef, MaestroPolicyView } from 'nexa-protocol/maestro/MaestroTypes.js';
 import type { TokenUsage } from 'nexa-protocol/providers/Types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
@@ -28,6 +29,91 @@ async function connect(): Promise<NexaClient> {
     return client;
 }
 describe('Nexa websocket lifetimes', (): void => {
+    it('round-trips the opt-in Mutation Testing model preference and clears it', async (): Promise<void> => {
+        const connected: NexaClient = await connect();
+        const peer: TestGateway | undefined = gateway;
+        if (peer === undefined) {
+            throw new Error('No peer');
+        }
+        const mutationModel: MaestroModelRef = { provider: 'openai', model: 'fixture-reviewer' };
+        const defaults: MaestroPolicyView = {
+            policy: {
+                goal: 'best-result',
+                roles: { plan: true, build: true, fix: true, review: true },
+                width: null,
+                models: {
+                    disabledProviders: [],
+                    disabledModels: [],
+                    baseModel: null,
+                    leadModel: null,
+                },
+                environments: { disabled: [] },
+                limits: {
+                    spending: { enabled: false, taskMicros: null, monthMicros: null },
+                    ceiling: { enabled: false, tier: 'mid' },
+                    data: { enabled: false, fileProviders: [] },
+                    agents: { enabled: false, maxCount: null, maxDepth: null },
+                    refusals: 'reroute',
+                },
+            },
+            revision: 0,
+            updatedAt: null,
+        };
+        let saved: MaestroPolicyView = defaults;
+        peer.handler = (socket: WebSocket, request: Request): void => {
+            let response: MaestroPolicyView = saved;
+            if (request.method === 'maestro.policy.set') {
+                const value: MaestroModelRef | null = saved.revision === 0 ? mutationModel : null;
+                const policy: MaestroPolicyView['policy'] = {
+                    ...defaults.policy,
+                    models: { ...defaults.policy.models, mutationModel: value },
+                };
+                expect(request.params).toEqual({ policy, revision: saved.revision });
+                saved = {
+                    policy,
+                    revision: saved.revision + 1,
+                    updatedAt: '2026-12-07T12:00:00Z',
+                };
+                response = saved;
+            } else if (Object.hasOwn(request.params, 'mutationModel')) {
+                expect(request.method).toBe(Method.MaestroPolicyGet);
+                expect(request.params).toEqual({ mutationModel: true });
+            } else {
+                expect(request.method).toBe(Method.MaestroPolicyGet);
+                expect(request.params).toEqual({});
+                response = {
+                    ...saved,
+                    policy: { ...saved.policy, models: defaults.policy.models },
+                };
+            }
+            socket.send(JSON.stringify({ id: request.id, ok: true, result: response }));
+        };
+        await expect(
+            connected.call(Method.MaestroPolicyGet, { mutationModel: true }),
+        ).resolves.toEqual(defaults);
+        for (const value of [mutationModel, null]) {
+            const policy: MaestroPolicyView['policy'] = {
+                ...saved.policy,
+                models: { ...saved.policy.models, mutationModel: value },
+            };
+            expect(
+                (
+                    await connected.call(Method.MaestroPolicySet, {
+                        policy,
+                        revision: saved.revision,
+                    })
+                ).policy.models.mutationModel,
+            ).toEqual(value);
+            expect(
+                (await connected.call(Method.MaestroPolicyGet, { mutationModel: true })).policy
+                    .models.mutationModel,
+            ).toEqual(value);
+            expect(
+                (await connected.call(Method.MaestroPolicyGet, {})).policy.models,
+            ).not.toHaveProperty('mutationModel');
+        }
+    });
+
     it.each([false, true])(
         'preserves saved-reply routing only on a gateway that supports it (supported=%s)',
         async (supported: boolean): Promise<void> => {
@@ -1000,7 +1086,9 @@ it.each([
                 method: 'agent.steer',
                 params: { runId: 'owned-run', message: 'Lead guidance', target: {} },
             });
-        } else expect(gateway.requests).toHaveLength(requestCount);
+        } else {
+            expect(gateway.requests).toHaveLength(requestCount);
+        }
         await expect(turn.steer(' ')).rejects.toThrow();
         await turn.cancel();
         expect(await turn.steer('Late')).toBe(false);
