@@ -1,4 +1,5 @@
 import { WorkerState, type WorkerStatus } from 'nexa-protocol/agent/WorkerStatusTypes.js';
+import { Scope } from 'nexa-protocol/gateway/GatewayScopeTypes.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { AskResult } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type {
@@ -29,6 +30,37 @@ async function connect(): Promise<NexaClient> {
     return client;
 }
 describe('Nexa websocket lifetimes', (): void => {
+    it('connects when an older gateway advertises the retired Maestro Activity methods', async (): Promise<void> => {
+        const retiredMethods: readonly string[] = [
+            'maestro.runs.list',
+            'maestro.runs.get',
+            'maestro.policy.history',
+            'maestro.policy.restore',
+        ];
+        gateway = new TestGateway({
+            ...hello,
+            features: {
+                ...hello.features,
+                methods: [...hello.features.methods, ...retiredMethods],
+                methodScopes: {
+                    ...hello.features.methodScopes,
+                    'maestro.runs.list': Scope.Read,
+                    'maestro.runs.get': Scope.Read,
+                    'maestro.policy.history': Scope.Read,
+                    'maestro.policy.restore': Scope.Write,
+                },
+            },
+        });
+        client = await NexaClient.connect({ url: await gateway.url(), requestTimeoutMs: 100 });
+        expect(client.connected).toBe(true);
+        for (const method of retiredMethods) {
+            expect(client.hello.features.methods).toContain(method);
+            expect(Object.values(Method)).not.toContain(method);
+        }
+        expect(client.hello.features.methods).toContain(Method.MaestroPolicyGet);
+        expect(client.hello.features.methods).toContain(Method.MaestroPolicySet);
+    });
+
     it('round-trips opt-in Mutation Testing and Nuance Hunter policy preferences', async (): Promise<void> => {
         const connected: NexaClient = await connect();
         const peer: TestGateway | undefined = gateway;
