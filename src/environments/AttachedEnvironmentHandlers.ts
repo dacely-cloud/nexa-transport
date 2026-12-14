@@ -10,6 +10,9 @@ import type {
     AttachedEnvironmentExecResult,
     AttachedEnvironmentList,
     AttachedEnvironmentListResult,
+    AttachedEnvironmentMcpCall,
+    AttachedEnvironmentMcpList,
+    AttachedEnvironmentMcpResult,
     AttachedEnvironmentPdfPage,
     AttachedEnvironmentPdfPageResult,
     AttachedEnvironmentPdfText,
@@ -33,7 +36,7 @@ export interface AttachedEnvironmentRequestContext {
 }
 
 /**
- * Runs the six operations Nexa asks an attached environment for.
+ * Runs the operations Nexa asks an attached environment for.
  *
  * @remarks
  * Paths are absolute paths in the environment's own syntax. An `exec` without `argv` is a command
@@ -69,6 +72,14 @@ export interface AttachedEnvironmentHandlers {
         operation: AttachedEnvironmentExcelText,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentExcelTextResult>;
+    /**
+     * Lists tools or calls one on an explicitly offered server. Retain complete MCP results,
+     * including tool-level errors. Stop work when the connection-bound signal aborts.
+     */
+    mcp?(
+        operation: AttachedEnvironmentMcpList | AttachedEnvironmentMcpCall,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentMcpResult>;
     /** Writes a whole file. */
     write(
         operation: AttachedEnvironmentWrite,

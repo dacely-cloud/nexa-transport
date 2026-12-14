@@ -103,6 +103,24 @@ const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
 );
 ```
 
+## Offer MCP tools
+
+When `AttachedEnvironmentHost.mcpSupported(client)` is true, declare the server names in
+`mcpServers` on the attachment and implement the optional `mcp(operation, context)` handler.
+Keep server URLs, launch commands and credentials in the host. Authorize each request against
+the workspace identified by `context.environment` and stop processing when `context.signal` aborts.
+A replica can offer only servers that its source already offers.
+
+For `mcp-list`, pass the optional opaque `cursor` to the named server's `tools/list`. For
+`mcp-call`, pass `name` and `arguments` to `tools/call`. Return `{ kind: 'mcp-result', result }`
+with the complete result object, including any `nextCursor`, content, structured output, metadata
+and tool-level `isError` flag. Throw `AttachedEnvironmentFailure` on transport or JSON-RPC failures.
+
+The owner may declare up to 64 distinct server names. Server and tool names allow 1 to 256
+UTF-16 code units each and exclude control characters. Each arguments or result object must fit
+in 4 MiB of UTF-8 JSON and the gateway frame. Oversized responses fail as a whole. MCP requests
+end on disconnect, even for keyed environments.
+
 ## Offer replicas
 
 Maestro can run several builders side by side, each in its own copy of the environment, and move

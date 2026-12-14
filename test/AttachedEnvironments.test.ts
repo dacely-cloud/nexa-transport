@@ -4,6 +4,10 @@ import { join } from 'node:path';
 import {
     AttachedEnvironmentCleanup,
     AttachedEnvironmentExcelTextLimit,
+    AttachedEnvironmentMcpLimit,
+    type AttachedEnvironmentMcpCall,
+    type AttachedEnvironmentMcpResult,
+    type AttachEnvironmentParams,
     AttachedEnvironmentPdfPageLimit,
     AttachedEnvironmentProcesses,
     AttachedEnvironmentReplication,
@@ -17,7 +21,8 @@ import {
     type AttachedEnvironmentRequestData,
     type AttachedEnvironmentResult,
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
-import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
+import { attachedEnvironmentMcpSize } from 'nexa-protocol/environments/AttachedEnvironmentMcp.js';
+import type { JsonObject, JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import {
     environmentsAttachParams,
@@ -60,6 +65,7 @@ class EnvironmentGateway {
         pdfPage: boolean = false,
         excelText: boolean = false,
         roots: boolean = false,
+        mcp: boolean = false,
     ) {
         this.gateway = new TestGateway({
             ...hello,
@@ -71,6 +77,7 @@ class EnvironmentGateway {
                 ...(pdfText ? { attachedPdfText: true } : {}),
                 ...(pdfPage ? { attachedPdfPage: true } : {}),
                 ...(excelText ? { attachedExcelText: true } : {}),
+                ...(mcp ? { attachedMcp: true } : {}),
                 ...(roots ? { attachedRoots: true } : {}),
             },
         });
@@ -181,8 +188,9 @@ async function connect(
     pdfPage: boolean = false,
     excelText: boolean = false,
     roots: boolean = false,
+    mcp: boolean = false,
 ): Promise<NexaClient> {
-    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage, excelText, roots);
+    peer = new EnvironmentGateway(scoped, replicas, pdfText, pdfPage, excelText, roots, mcp);
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
@@ -1609,5 +1617,326 @@ describe('AttachedEnvironmentHost under a key', (): void => {
                 .size,
         ).toBe(1);
         await host.detach();
+    });
+});
+
+const mcpAttachment: AttachEnvironmentParams = {
+    name: 'Tools',
+    platform: 'linux',
+    root: '/workspace',
+    mcpServers: ['catalog'],
+};
+const mcpCall: AttachedEnvironmentMcpCall = {
+    kind: 'mcp-call',
+    server: 'catalog',
+    name: 'item.lookup',
+    arguments: { ids: [1, 2], nested: { key: 'α' } },
+};
+const mcpAnswer: AttachedEnvironmentMcpResult = {
+    kind: 'mcp-result',
+    result: {
+        content: [
+            { type: 'text', text: 'Unable to find entry' },
+            { type: 'image', mimeType: 'image/png', data: 'AQ==' },
+        ],
+        isError: true,
+        structuredContent: { missing: [1] },
+        _meta: { reference: 'α' },
+    },
+};
+
+describe('attached MCP servers', (): void => {
+    it('validates private declarations, cursors, names and object envelopes', (): void => {
+        expect(environmentsAttachParams(mcpAttachment)).toBe(true);
+        for (const mcpServers of [
+            [],
+            [''],
+            ['bad\nname'],
+            ['x'.repeat(257)],
+            Array<string>(65).fill('x'),
+        ]) {
+            expect(environmentsAttachParams({ ...mcpAttachment, mcpServers })).toBe(false);
+        }
+        const envelope: Pick<AttachedEnvironmentRequestData, 'requestId' | 'environmentId'> = {
+            requestId: 'req',
+            environmentId: 'env',
+        };
+        expect(isEventData('environment.request', { ...envelope, operation: mcpCall })).toBe(true);
+        for (const operation of [
+            { ...mcpCall, server: '' },
+            { ...mcpCall, name: 'bad\x7f' },
+            { ...mcpCall, arguments: [] },
+            { ...mcpCall, cursor: 'extra' },
+            { kind: 'mcp-list', server: 'ok', cursor: 'x'.repeat(4097) },
+        ]) {
+            expect(isEventData('environment.request', { ...envelope, operation })).toBe(false);
+        }
+        expect(environmentsRespondParams({ requestId: 'req', result: mcpAnswer })).toBe(true);
+        expect(
+            environmentsRespondParams({
+                requestId: 'req',
+                result: { kind: 'mcp-result', result: null },
+            }),
+        ).toBe(false);
+    });
+
+    it('counts escaped UTF-8 exactly and fails closed on unsupported JSON without clipping results', (): void => {
+        const escaped: JsonObject = { 'a\nb': ['\u0000', '🦉', '\ud800', 1.23, true, false, null] };
+        expect(attachedEnvironmentMcpSize(escaped)).toBe(
+            Buffer.byteLength(JSON.stringify(escaped)),
+        );
+        for (const invalid of [
+            Infinity,
+            NaN,
+            Number.MAX_SAFE_INTEGER + 1,
+            undefined,
+            1n,
+            new Date(),
+        ]) {
+            expect(attachedEnvironmentMcpSize({ invalid })).toBeNull();
+        }
+        let nested: JsonObject = {};
+        for (let i: number = 0; i < AttachedEnvironmentMcpLimit.JsonDepth; i++) {
+            nested = { nested };
+        }
+        expect(attachedEnvironmentMcpSize(nested)).not.toBeNull();
+        expect(attachedEnvironmentMcpSize({ nested })).toBeNull();
+        expect(
+            attachedEnvironmentMcpSize({
+                items: Array<boolean>(AttachedEnvironmentMcpLimit.JsonNodes).fill(false),
+            }),
+        ).toBeNull();
+        const max: number = AttachedEnvironmentMcpLimit.JsonBytes;
+        const large: AttachedEnvironmentMcpResult = {
+            kind: 'mcp-result',
+            result: { x: 'é'.repeat((max - 8) / 2) },
+        };
+        expect(attachedEnvironmentMcpSize(large.result)).toBe(max);
+        expect(AttachedEnvironmentResults.fit(large, max + 1055)).toBe(large);
+        expect(AttachedEnvironmentResults.fit(large, max + 1054)).toMatchObject({ kind: 'error' });
+        expect(
+            AttachedEnvironmentResults.fit(
+                { kind: 'mcp-result', result: { x: 'é'.repeat(max / 2) } },
+                max * 2,
+            ),
+        ).toMatchObject({ kind: 'error' });
+    });
+
+    it.each([false, true])(
+        'negotiates tools with an active gateway (%s), a handler, and a private immutable offer',
+        async (enabled: boolean): Promise<void> => {
+            const connected: NexaClient = await connect(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                enabled,
+            );
+            expect(AttachedEnvironmentHost.mcpSupported(connected)).toBe(enabled);
+            const declared: string[] = ['catalog'];
+            let calls: number = 0;
+            const served: AttachedEnvironmentHandlers = {
+                ...handlers(),
+                mcp: (operation, context): Promise<AttachedEnvironmentMcpResult> => {
+                    calls++;
+                    expect(context.environment.root).toBe('/workspace');
+                    if (operation.kind === 'mcp-list') {
+                        return Promise.resolve({
+                            kind: 'mcp-result',
+                            result: {
+                                tools: [{ name: 'item.lookup', inputSchema: { type: 'object' } }],
+                                nextCursor: operation.cursor ?? null,
+                            },
+                        });
+                    }
+                    expect(operation).toEqual(mcpCall);
+                    return Promise.resolve(mcpAnswer);
+                },
+            };
+            await expect(
+                AttachedEnvironmentHost.attach(
+                    connected,
+                    { ...mcpAttachment, mcpServers: ['dup', 'dup'] },
+                    served,
+                ),
+            ).rejects.toThrow('distinct');
+            const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                { ...mcpAttachment, mcpServers: declared },
+                served,
+            );
+            const absent: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+                connected,
+                mcpAttachment,
+                handlers(),
+            );
+            declared.push('other');
+            try {
+                expect(peer?.attachments[0]?.params['mcpServers']).toEqual(
+                    enabled ? ['catalog'] : undefined,
+                );
+                expect(peer?.attachments[1]?.params['mcpServers']).toBeUndefined();
+                const denied: Partial<AttachedEnvironmentResult> = {
+                    kind: 'error',
+                    code: 'unsupported',
+                };
+                expect(
+                    await peer?.ask({
+                        environmentId: absent.id,
+                        requestId: 'missing',
+                        operation: mcpCall,
+                    }),
+                ).toMatchObject(denied);
+                expect(
+                    await peer?.ask({
+                        environmentId: host.id,
+                        requestId: 'denied',
+                        operation: { ...mcpCall, server: 'other' },
+                    }),
+                ).toMatchObject(denied);
+                const call: JsonValue | undefined = await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'call',
+                    operation: mcpCall,
+                });
+                const list: JsonValue | undefined = await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'list',
+                    operation: { kind: 'mcp-list', server: 'catalog', cursor: 'opaque/1' },
+                });
+                if (enabled) {
+                    expect(call).toEqual(mcpAnswer);
+                    expect(list).toEqual({
+                        kind: 'mcp-result',
+                        result: {
+                            tools: [{ name: 'item.lookup', inputSchema: { type: 'object' } }],
+                            nextCursor: 'opaque/1',
+                        },
+                    });
+                } else {
+                    expect(call).toMatchObject(denied);
+                    expect(list).toMatchObject(denied);
+                }
+                expect(calls).toBe(enabled ? 2 : 0);
+            } finally {
+                await host.detach();
+                await absent.detach();
+            }
+        },
+    );
+
+    it('fails oversized arguments before invoking the handler, and preserves operation errors', async (): Promise<void> => {
+        const connected: NexaClient = await connect(false, false, false, false, false, false, true);
+        let calls: number = 0;
+        const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            connected,
+            mcpAttachment,
+            {
+                ...handlers(),
+                mcp: (): Promise<AttachedEnvironmentMcpResult> => {
+                    calls++;
+                    throw new AttachedEnvironmentFailure('denied', 'Tool refused');
+                },
+            },
+        );
+        try {
+            const oversized: AttachedEnvironmentMcpCall = {
+                ...mcpCall,
+                arguments: { x: 'a'.repeat(AttachedEnvironmentMcpLimit.JsonBytes) },
+            };
+            expect(
+                await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'oversized',
+                    operation: oversized,
+                }),
+            ).toMatchObject({ kind: 'error', code: 'failed' });
+            expect(calls).toBe(0);
+            expect(
+                await peer?.ask({
+                    environmentId: host.id,
+                    requestId: 'refused',
+                    operation: mcpCall,
+                }),
+            ).toEqual({ kind: 'error', code: 'denied', message: 'Tool refused' });
+            expect(calls).toBe(1);
+        } finally {
+            await host.detach();
+        }
+    });
+
+    it('aborts in-flight MCP operations on disconnect', async (): Promise<void> => {
+        const connected: NexaClient = await connect(false, false, false, false, false, false, true);
+        const started: PromiseWithResolvers<AbortSignal> = Promise.withResolvers();
+        const finish: PromiseWithResolvers<void> = Promise.withResolvers();
+        const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            connected,
+            mcpAttachment,
+            {
+                ...handlers(),
+                mcp: async (_operation, context): Promise<AttachedEnvironmentMcpResult> => {
+                    started.resolve(context.signal);
+                    await finish.promise;
+                    return mcpAnswer;
+                },
+            },
+            { key: 'stable' },
+        );
+        try {
+            void peer?.ask({ environmentId: host.id, requestId: 'pending', operation: mcpCall });
+            const signal: AbortSignal = await started.promise;
+            connected.close();
+            await expect.poll((): boolean => signal.aborted).toBe(true);
+        } finally {
+            finish.resolve();
+            await host.detach();
+        }
+        expect(peer?.answers).toEqual([]);
+    });
+
+    it('restricts replica servers to their source and cancels work when the source detaches', async (): Promise<void> => {
+        const connected: NexaClient = await connect(false, true, false, false, false, false, true);
+        const started: PromiseWithResolvers<AbortSignal> = Promise.withResolvers();
+        const served: AttachedEnvironmentHandlers = {
+            ...handlers(),
+            mcp: async (_operation, context): Promise<AttachedEnvironmentMcpResult> => {
+                started.resolve(context.signal);
+                await new Promise<void>((resolve): void =>
+                    context.signal.addEventListener('abort', (): void => resolve(), { once: true }),
+                );
+                return mcpAnswer;
+            },
+        };
+        const source: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            connected,
+            mcpAttachment,
+            served,
+            { replicas: new FakeReplicas() },
+        );
+        const replica: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            connected,
+            { ...mcpAttachment, replicaOf: source.id, mcpServers: ['catalog', 'new'] },
+            served,
+        );
+        try {
+            expect(peer?.attachments[1]?.params['mcpServers']).toEqual(['catalog']);
+            void peer?.ask({ environmentId: replica.id, requestId: 'run', operation: mcpCall });
+            const signal: AbortSignal = await started.promise;
+            await source.detach();
+            expect(signal.aborted).toBe(true);
+            expect(peer?.answers).toEqual([]);
+            expect(
+                await peer?.ask({
+                    environmentId: replica.id,
+                    requestId: 'ended',
+                    operation: mcpCall,
+                }),
+            ).toMatchObject({ kind: 'error', code: 'unsupported' });
+        } finally {
+            await source.detach();
+            await replica.detach();
+        }
     });
 });

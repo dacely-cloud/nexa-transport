@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
+import { attachedEnvironmentMcpSize } from 'nexa-protocol/environments/AttachedEnvironmentMcp.js';
 import {
     AttachedEnvironmentExcelTextLimit,
     type AttachedEnvironmentExecResult,
@@ -25,6 +26,8 @@ export class AttachedEnvironmentResults {
     public static readonly maximumEntries: number = 100_000;
     /** Bytes reserved for the request envelope around the answer. */
     static readonly #envelope: number = 1024;
+    /** JSON bytes wrapping the nested MCP result object. */
+    static readonly #mcpWrapper: number = '{"kind":"mcp-result","result":}'.length;
     static readonly #encoder: TextEncoder = new TextEncoder();
 
     /** The answer, reduced where needed to fit `frameBytes`. */
@@ -64,6 +67,14 @@ export class AttachedEnvironmentResults {
                           'The Excel text receipt exceeds the attachment response limit',
                       )
                     : result;
+            case 'mcp-result': {
+                const bytes: number | null = attachedEnvironmentMcpSize(result.result);
+                return bytes === null || bytes + this.#mcpWrapper > budget
+                    ? AttachedEnvironmentResults.#tooLarge(
+                          'Invalid MCP result or complete response exceeds the attachment limit',
+                      )
+                    : result;
+            }
             case 'list':
                 return result.entries.length > AttachedEnvironmentResults.maximumEntries ||
                     AttachedEnvironmentResults.#bytes(JSON.stringify(result)) > budget

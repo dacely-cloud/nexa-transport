@@ -31,6 +31,7 @@ import {
     type AttachedEnvironmentReplicaProvider,
     type AttachedEnvironmentReplicaService,
 } from './AttachedEnvironmentReplicas.js';
+import { AttachedEnvironmentMcpOwner, type McpOperation } from './AttachedEnvironmentMcpOwner.js';
 import { AttachedEnvironmentResults } from './AttachedEnvironmentResults.js';
 
 export { AttachedEnvironmentFailure } from './AttachedEnvironmentFailure.js';
@@ -61,6 +62,7 @@ export interface AttachedEnvironmentHostOptions<R = never> {
      * gateway restarts and replicas, the turns that use it keep running while the client
      * reconnects, and requests Nexa sends again after a reconnect are answered once: a request
      * still running is answered when it finishes, one already answered gets the same answer again.
+     * MCP requests end on disconnect and are never replayed.
      * Excel text requests are scoped to one attachment and are read again if sent after reattachment.
      */
     readonly key?: string;
@@ -85,6 +87,7 @@ type RequestListener = (data: AttachedEnvironmentRequestData) => void;
 /** Dispatch target and its current opt-in to scoped workbook reads. */
 interface RequestOwner {
     readonly listen: RequestListener;
+    readonly mcp?: () => AttachedEnvironmentMcpOwner | undefined;
     readonly excelAvailable?: () => boolean;
 }
 
@@ -98,7 +101,10 @@ interface ExcelAttachment {
 }
 
 /** Operations with the existing cross-connection answer behavior. */
-type OrdinaryOperation = Exclude<AttachedEnvironmentOperation, AttachedEnvironmentExcelText>;
+type OrdinaryOperation = Exclude<
+    AttachedEnvironmentOperation,
+    AttachedEnvironmentExcelText | McpOperation
+>;
 
 /** Routes `environment.request` events of one client to its hosts with a single subscription. */
 class AttachedEnvironmentDispatch {
@@ -135,6 +141,11 @@ class AttachedEnvironmentDispatch {
     /** The source authority on this client, if it offers Excel. */
     public excelOwner(id: string): (() => boolean) | undefined {
         return this.#listeners.get(id)?.excelAvailable;
+    }
+
+    /** The source's current MCP authority, scoped to this client. */
+    public mcpOwner(id: string): AttachedEnvironmentMcpOwner | undefined {
+        return this.#listeners.get(id)?.mcp?.();
     }
 
     /** Stops routing requests for `id`; the last removal drops the subscription. */
@@ -179,7 +190,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     #replicas: AttachedEnvironmentReplicaService | null = null;
     #generation: AbortController = new AbortController();
     #unsubscribeReconnect: (() => void) | null = null;
-    #unsubscribeExcelClose: (() => void) | undefined;
+    #unsubscribeOwnerClose: (() => void) | undefined;
+    #mcp: AttachedEnvironmentMcpOwner | undefined;
     #excel: ExcelAttachment | undefined;
     /** Requests being served, by request id, so one sent again is not run twice. */
     readonly #serving: Set<string> = new Set();
@@ -249,6 +261,11 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         );
     }
 
+    /** Whether owners can offer MCP tools through this gateway. */
+    public static mcpSupported(client: NexaClient): boolean {
+        return this.supported(client) && client.hello.features.attachedMcp === true;
+    }
+
     /**
      * Attaches an environment and starts answering its requests.
      *
@@ -267,9 +284,13 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             );
         }
         const { replicas: provider, ...serving } = options;
-        const { pdfText, pdfPage, excelText, ...base }: AttachEnvironmentParams = definition;
+        const { pdfText, pdfPage, excelText, mcpServers, ...base }: AttachEnvironmentParams =
+            definition;
         const offered: AttachEnvironmentParams = {
             ...base,
+            ...(mcpServers !== undefined && handlers.mcp !== undefined
+                ? { mcpServers: AttachedEnvironmentMcpOwner.snapshot(mcpServers) }
+                : {}),
             ...(pdfText === true && handlers.pdfText !== undefined ? { pdfText } : {}),
             ...(pdfPage === true && handlers.pdfPage !== undefined ? { pdfPage } : {}),
             ...(excelText === true && handlers.excelText !== undefined ? { excelText } : {}),
@@ -278,8 +299,10 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             provider !== undefined && AttachedEnvironmentHost.replicasSupported(client)
                 ? provider.replication
                 : undefined;
+        const mcp: AttachedEnvironmentMcpOwner | undefined = this.#mcpOffer(client, offered);
         const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
             client,
+            mcp,
             offered,
             replication,
             options.key,
@@ -301,7 +324,10 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             if (greeting !== undefined && client.connected && client.hello === greeting) {
                 host.#beginExcel(greeting, undefined);
             }
-            host.#unsubscribeExcelClose = client.onClose((): void => host.#endExcel());
+        }
+        if (offered.excelText === true || offered.mcpServers !== undefined) {
+            host.#mcp = mcp;
+            host.#unsubscribeOwnerClose = client.onClose((): void => host.#endOwner());
         }
         if (provider !== undefined && replication !== undefined) {
             host.#replicas = new AttachedEnvironmentReplicas<R>(
@@ -328,6 +354,24 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return host;
     }
 
+    static #mcpOffer(
+        client: NexaClient,
+        definition: AttachEnvironmentParams,
+    ): AttachedEnvironmentMcpOwner | undefined {
+        const { mcpServers, replicaOf }: AttachEnvironmentParams = definition;
+        if (mcpServers === undefined || !this.mcpSupported(client)) {
+            return undefined;
+        }
+        return AttachedEnvironmentMcpOwner.offer(
+            client,
+            mcpServers,
+            replicaOf,
+            replicaOf === undefined
+                ? undefined
+                : AttachedEnvironmentDispatch.of(client).mcpOwner(replicaOf),
+        );
+    }
+
     /**
      * The attach request: scoped execution only when negotiated, replication only from a provider,
      * `replicaOf` only when the gateway serves replicas, and declared roots and exclusions only
@@ -335,6 +379,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
      */
     static #attachParams(
         client: NexaClient,
+        mcp: AttachedEnvironmentMcpOwner | undefined,
         definition: AttachEnvironmentParams,
         replication: AttachedEnvironmentReplication | undefined,
         key: string | undefined,
@@ -344,6 +389,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             pdfText,
             pdfPage,
             excelText,
+            mcpServers: _servers,
             replication: _declared,
             replicaOf,
             key: _key,
@@ -355,6 +401,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         const declared: boolean = client.hello.features.attachedRoots === true;
         return {
             ...base,
+            ...(mcp === undefined ? {} : { mcpServers: mcp.servers }),
             ...(roots !== undefined && declared ? { roots } : {}),
             ...(excluded !== undefined && roots !== undefined && declared ? { excluded } : {}),
             ...(key !== undefined &&
@@ -427,8 +474,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         this.#lifetime.abort();
         this.#generation.abort();
         this.#unsubscribeReconnect?.();
-        this.#unsubscribeExcelClose?.();
-        this.#endExcel();
+        this.#unsubscribeOwnerClose?.();
+        this.#endOwner();
         AttachedEnvironmentDispatch.of(this.#client).remove(this.#environment.id);
         try {
             if (this.#client.connected) {
@@ -447,6 +494,9 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
 
     #listen(): void {
         AttachedEnvironmentDispatch.of(this.#client).add(this.#environment.id, {
+            ...(this.#definition.mcpServers === undefined
+                ? {}
+                : { mcp: (): AttachedEnvironmentMcpOwner | undefined => this.#mcp }),
             ...(this.#definition.excelText === true
                 ? { excelAvailable: (): boolean => this.#excelAvailable(this.#excel) }
                 : {}),
@@ -455,7 +505,9 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 const work: Promise<void> | undefined =
                     operation.kind === 'excel-text'
                         ? this.#serveExcel(data, operation)
-                        : this.#ordinary(data.requestId, operation);
+                        : operation.kind === 'mcp-list' || operation.kind === 'mcp-call'
+                          ? this.#serveMcp(data, operation)
+                          : this.#ordinary(data.requestId, operation);
                 if (work === undefined) {
                     return;
                 }
@@ -498,8 +550,13 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         // waiting as soon as it attaches it again, before its answer to the attach arrives.
         await this.#discardReplicas();
         try {
+            const mcp: AttachedEnvironmentMcpOwner | undefined = AttachedEnvironmentHost.#mcpOffer(
+                this.#client,
+                this.#definition,
+            );
             const params: AttachEnvironmentParams = AttachedEnvironmentHost.#attachParams(
                 this.#client,
+                mcp,
                 this.#definition,
                 this.#replicas !== null && AttachedEnvironmentHost.replicasSupported(this.#client)
                     ? this.#replicas.replication
@@ -515,6 +572,9 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             const excel: ExcelAttachment | undefined =
                 greeting === undefined ? undefined : this.#beginExcel(greeting, attaching);
             this.#environment = await attaching;
+            if (mcp?.active(this.#client) === true && !this.#lifetime.signal.aborted) {
+                this.#mcp = mcp;
+            }
             if (excel !== undefined) {
                 excel.pending = undefined;
             }
@@ -571,6 +631,53 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         const accepted: boolean = await this.#respond(requestId, fitted, signal);
         if (!accepted && result.kind === 'replica') {
             await this.#discardUnclaimed(result.environment.id);
+        }
+    }
+
+    #endOwner(): void {
+        this.#mcp?.close();
+        this.#mcp = undefined;
+        this.#endExcel();
+    }
+
+    /** MCP calls can have side effects. They never enter the cross-connection replay cache. */
+    async #serveMcp(data: AttachedEnvironmentRequestData, operation: McpOperation): Promise<void> {
+        const { requestId, environmentId }: AttachedEnvironmentRequestData = data;
+        const owner: AttachedEnvironmentMcpOwner | undefined = this.#mcp;
+        if (this.#serving.has(requestId)) {
+            return;
+        }
+        this.#serving.add(requestId);
+        const signal: AbortSignal =
+            owner?.active(this.#client) === true ? owner.signal : this.#generation.signal;
+        try {
+            let result: AttachedEnvironmentResult;
+            try {
+                if (!owner?.active(this.#client) || environmentId !== this.id) {
+                    throw new AttachedEnvironmentFailure(
+                        'unsupported',
+                        'MCP tools are unavailable on this attachment',
+                    );
+                }
+                result = await owner.invoke(operation, this.#handlers, {
+                    requestId,
+                    signal,
+                    environment: this.#environment,
+                });
+            } catch (error: unknown) {
+                result = AttachedEnvironmentHost.#error(error);
+            }
+            if (!signal.aborted && this.#client.connected && owner === this.#mcp) {
+                const budget: number =
+                    this.#options.maximumFrameBytes ?? this.#client.hello.policy.maxPayloadBytes;
+                await this.#respond(
+                    requestId,
+                    AttachedEnvironmentResults.fit(result, budget),
+                    signal,
+                );
+            }
+        } finally {
+            this.#serving.delete(requestId);
         }
     }
 
