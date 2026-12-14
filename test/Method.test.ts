@@ -1,9 +1,11 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { NexaClient } from '../src/networking/NexaClient.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
-import type { AskResult } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
+import type { ConversationRetryParams } from 'nexa-protocol/gateway/ConversationTypes.js';
+import type { AskParams, AskResult } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type { GatewayMethods } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import { methodValidators } from 'nexa-protocol/schema/MethodValidators.js';
+import type { Validator } from 'nexa-protocol/schema/Validators.js';
 import { result } from './Support.js';
 
 /** Compile-time contracts; never invokes a live client. */
@@ -60,6 +62,33 @@ describe('Method enum', (): void => {
                 expect(methodValidators[method].params({ message: 'Hi', targetTimeSeconds })).toBe(
                     false,
                 );
+            }
+        }
+    });
+    it('bounds the optional Maestro job ceiling independently of the soft target', (): void => {
+        for (const method of [Method.AgentAsk, Method.AgentStream, Method.SessionsRetry]) {
+            const validate: Validator = methodValidators[method].params;
+            const params: ConversationRetryParams | AskParams =
+                method === Method.SessionsRetry
+                    ? {
+                          id: 'source',
+                          message: { kind: 'response', key: 'original' },
+                          mode: 'regenerate',
+                          requestId: '73e64fa7-3fcb-4d10-a755-2453896c6337',
+                      }
+                    : { message: 'Work' };
+            expect(validate({ ...params, maestro: { goal: 'balanced' } })).toBe(true);
+            for (const maxTimeSeconds of [1, 2700, 7200]) {
+                expect(
+                    validate({
+                        ...params,
+                        targetTimeSeconds: 1800,
+                        maestro: { goal: 'balanced', maxTimeSeconds },
+                    }),
+                ).toBe(true);
+            }
+            for (const maxTimeSeconds of [null, '120', true, 0, -1, 1.5, 7201, NaN, Infinity, {}]) {
+                expect(validate({ ...params, maestro: { maxTimeSeconds } })).toBe(false);
             }
         }
     });

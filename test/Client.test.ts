@@ -174,7 +174,7 @@ describe('Nexa websocket lifetimes', (): void => {
             const routed: ConversationRetryParams = {
                 ...retry,
                 model: { source: 'maestro', provider: 'nerva', model: 'maestro' },
-                maestro: { goal: 'balanced' },
+                maestro: { goal: 'balanced', maxTimeSeconds: 2700 },
             };
             if (!supported) {
                 const before: number = gateway.requests.length;
