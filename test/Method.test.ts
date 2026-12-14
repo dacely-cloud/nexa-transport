@@ -78,7 +78,7 @@ describe('Method enum', (): void => {
                       }
                     : { message: 'Work' };
             expect(validate({ ...params, maestro: { goal: 'balanced' } })).toBe(true);
-            for (const maxTimeSeconds of [1, 2700, 7200]) {
+            for (const maxTimeSeconds of [1, 2700, 7200, 7201, 28800]) {
                 expect(
                     validate({
                         ...params,
@@ -87,7 +87,18 @@ describe('Method enum', (): void => {
                     }),
                 ).toBe(true);
             }
-            for (const maxTimeSeconds of [null, '120', true, 0, -1, 1.5, 7201, NaN, Infinity, {}]) {
+            for (const maxTimeSeconds of [
+                null,
+                '120',
+                true,
+                0,
+                -1,
+                1.5,
+                28801,
+                NaN,
+                Infinity,
+                {},
+            ]) {
                 expect(validate({ ...params, maestro: { maxTimeSeconds } })).toBe(false);
             }
         }
