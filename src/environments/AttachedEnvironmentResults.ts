@@ -89,9 +89,14 @@ export class AttachedEnvironmentResults {
                     message: result.message.slice(0, 4000),
                     ...(result.partial === true ? { partial: true } : {}),
                 };
+            case 'replica':
+                return AttachedEnvironmentResults.#bytes(JSON.stringify(result)) > budget
+                    ? AttachedEnvironmentResults.#tooLarge(
+                          'The replica exceeds the attachment response limit',
+                      )
+                    : result;
             case 'done':
             case 'stat':
-            case 'replica':
             case 'promoted':
                 return result;
         }

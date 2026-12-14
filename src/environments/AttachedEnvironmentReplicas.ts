@@ -6,6 +6,7 @@ import type {
     AttachedEnvironment,
     AttachedEnvironmentDiscard,
     AttachedEnvironmentDoneResult,
+    AttachedEnvironmentMaterialize,
     AttachedEnvironmentProcesses,
     AttachedEnvironmentPromote,
     AttachedEnvironmentPromotedResult,
@@ -32,8 +33,21 @@ export interface AttachedEnvironmentReplicaSource<R> {
     readonly processes: AttachedEnvironmentProcesses;
     /** The provider's own handle, given back to {@link AttachedEnvironmentReplicaProvider.promote} and discard. */
     readonly replica: R;
+    /** Single-use snapshot retained at creation only when requested. */
+    readonly reservation?: string;
     /** Makes replicas of this replica; absent when it cannot be replicated itself. */
     readonly replicas?: AttachedEnvironmentReplicaProvider<R>;
+}
+
+/** Owns a sibling snapshot of one source. Both operations consume the handle. */
+export interface AttachedEnvironmentReplicaReservations<R> {
+    /** Opens an independent child from the retained state. */
+    materialize(
+        operation: AttachedEnvironmentMaterialize,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentReplicaSource<R>>;
+    /** Frees an unused snapshot. Releasing a consumed snapshot is harmless. */
+    release(reservation: string): Promise<void>;
 }
 
 /**
@@ -55,6 +69,8 @@ export interface AttachedEnvironmentReplicaSource<R> {
 export interface AttachedEnvironmentReplicaProvider<R> {
     /** The replication contract the provider implements. */
     readonly replication: AttachedEnvironmentReplication;
+    /** Optional immutable snapshots. The source must opt in on attach. */
+    readonly reservations?: AttachedEnvironmentReplicaReservations<R>;
     /** Creates an independent copy of the source in its current state. */
     replicate(
         operation: AttachedEnvironmentReplicate,
@@ -88,6 +104,11 @@ export type AttachedEnvironmentReplicaAttach<R> = (
 export interface AttachedEnvironmentReplicaService {
     /** The contract to declare on attach. */
     readonly replication: AttachedEnvironmentReplication;
+    materialize(
+        operation: AttachedEnvironmentMaterialize,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentReplicaResult>;
+    releaseReservation(reservation?: string): Promise<AttachedEnvironmentDoneResult>;
     /** Replicas currently held. */
     readonly size: number;
     replicate(
@@ -117,6 +138,8 @@ interface HeldReplica<R> {
 export class AttachedEnvironmentReplicas<R> implements AttachedEnvironmentReplicaService {
     readonly #provider: AttachedEnvironmentReplicaProvider<R>;
     readonly #attach: AttachedEnvironmentReplicaAttach<R>;
+    #reservation: string | undefined;
+    #reserving = false;
     readonly #held: Map<string, HeldReplica<R>> = new Map();
 
     /**
@@ -144,20 +167,112 @@ export class AttachedEnvironmentReplicas<R> implements AttachedEnvironmentReplic
         operation: AttachedEnvironmentReplicate,
         context: AttachedEnvironmentRequestContext,
     ): Promise<AttachedEnvironmentReplicaResult> {
-        const made: AttachedEnvironmentReplicaSource<R> = await this.#provider.replicate(
-            operation,
-            context,
-        );
-        let attachment: AttachedEnvironmentReplicaAttachment;
+        context.signal.throwIfAborted();
+        const reserve: boolean =
+            operation.reserve === true &&
+            !this.#reserving &&
+            this.#reservation === undefined &&
+            this.#provider.reservations !== undefined;
+        let request: AttachedEnvironmentReplicate = operation;
+        if (!reserve && operation.reserve === true) {
+            const { reserve: _requested, ...ordinary }: AttachedEnvironmentReplicate = operation;
+            request = ordinary;
+        }
+        if (reserve) {
+            this.#reserving = true;
+        }
+        try {
+            const made: AttachedEnvironmentReplicaSource<R> = await this.#provider.replicate(
+                request,
+                context,
+            );
+            return await this.#publish(made, context, reserve);
+        } finally {
+            if (reserve) {
+                this.#reserving = false;
+            }
+        }
+    }
+
+    /** Consume before awaiting so two concurrent requests cannot open the same snapshot. */
+    public async materialize(
+        operation: AttachedEnvironmentMaterialize,
+        context: AttachedEnvironmentRequestContext,
+    ): Promise<AttachedEnvironmentReplicaResult> {
+        context.signal.throwIfAborted();
+        const owner: AttachedEnvironmentReplicaReservations<R> | undefined =
+            this.#provider.reservations;
+        if (owner === undefined || this.#reservation !== operation.reservation) {
+            throw new AttachedEnvironmentFailure(
+                'not-found',
+                'No matching snapshot on this source',
+            );
+        }
+        this.#reservation = undefined;
+        let made: AttachedEnvironmentReplicaSource<R>;
+        try {
+            made = await owner.materialize(operation, context);
+        } catch (error: unknown) {
+            await owner.release(operation.reservation);
+            throw error;
+        }
+        return this.#publish(made, context, false);
+    }
+
+    /** Releases only a ticket owned by this attachment. Omit the id for owner teardown. */
+    public async releaseReservation(
+        reservation: string | undefined = this.#reservation,
+    ): Promise<AttachedEnvironmentDoneResult> {
+        if (reservation !== undefined && reservation === this.#reservation) {
+            this.#reservation = undefined;
+            await this.#provider.reservations?.release(reservation);
+        }
+        return { kind: 'done' };
+    }
+
+    async #publish(
+        made: AttachedEnvironmentReplicaSource<R>,
+        context: AttachedEnvironmentRequestContext,
+        reserve: boolean,
+    ): Promise<AttachedEnvironmentReplicaResult> {
+        const { reservation }: AttachedEnvironmentReplicaSource<R> = made;
+        let attachment: AttachedEnvironmentReplicaAttachment | undefined;
         try {
             context.signal.throwIfAborted();
+            if (
+                reservation !== undefined &&
+                (!reserve ||
+                    typeof reservation !== 'string' ||
+                    !/^reservation-[0-9a-f]{32}$/u.test(reservation))
+            ) {
+                throw new AttachedEnvironmentFailure('failed', 'Invalid replica reservation');
+            }
             attachment = await this.#attach(made.definition, made.handlers, made.replicas);
+            context.signal.throwIfAborted();
         } catch (error: unknown) {
-            await this.#provider.discard(made.replica);
+            try {
+                await attachment?.detach();
+            } finally {
+                try {
+                    if (reservation !== undefined && reservation !== this.#reservation) {
+                        await this.#provider.reservations?.release(reservation);
+                    }
+                } finally {
+                    await this.#provider.discard(made.replica);
+                }
+            }
             throw error;
         }
         this.#held.set(attachment.environment.id, { attachment, replica: made.replica });
-        return { kind: 'replica', environment: attachment.environment, processes: made.processes };
+        if (reservation !== undefined) {
+            this.#reservation = reservation;
+        }
+        return {
+            kind: 'replica',
+            environment: attachment.environment,
+            processes: made.processes,
+            ...(reservation === undefined ? {} : { reservation }),
+        };
     }
 
     /** Carries a held replica's changes into the source. */
@@ -197,7 +312,13 @@ export class AttachedEnvironmentReplicas<R> implements AttachedEnvironmentReplic
                 this.#release(id),
             ),
         );
-        return results.flat();
+        const failures: Error[] = results.flat();
+        try {
+            await this.releaseReservation();
+        } catch (error: unknown) {
+            failures.push(AttachedEnvironmentReplicas.#asError(error));
+        }
+        return failures;
     }
 
     /** Forgets, detaches and destroys one replica, returning what failed. */

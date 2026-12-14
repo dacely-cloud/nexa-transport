@@ -12,6 +12,7 @@ import type {
     AttachedEnvironmentExec,
     AttachedEnvironmentExecResult,
     AttachedEnvironmentOperation,
+    AttachedEnvironmentReplicaResult,
     AttachedEnvironmentReplication,
     AttachedEnvironmentRequestData,
     AttachedEnvironmentRespondResult,
@@ -42,6 +43,7 @@ export type {
 } from './AttachedEnvironmentHandlers.js';
 export type {
     AttachedEnvironmentReplicaProvider,
+    AttachedEnvironmentReplicaReservations,
     AttachedEnvironmentReplicaSource,
 } from './AttachedEnvironmentReplicas.js';
 
@@ -88,6 +90,7 @@ type RequestListener = (data: AttachedEnvironmentRequestData) => void;
 interface RequestOwner {
     readonly listen: RequestListener;
     readonly mcp?: () => AttachedEnvironmentMcpOwner | undefined;
+    readonly reservationsAvailable?: () => boolean;
     readonly excelAvailable?: () => boolean;
 }
 
@@ -136,6 +139,11 @@ class AttachedEnvironmentDispatch {
                 this.#listeners.get(data.environmentId)?.listen(data);
             },
         );
+    }
+
+    /** Whether the parent actively grants snapshot support on this connection. */
+    public reservationsAvailable(id: string): boolean {
+        return this.#listeners.get(id)?.reservationsAvailable?.() === true;
     }
 
     /** The source authority on this client, if it offers Excel. */
@@ -188,6 +196,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     #environment: AttachedEnvironment;
     #verification: AttachEnvironmentParams['verification'];
     #replicas: AttachedEnvironmentReplicaService | null = null;
+    #snapshotLifetime: AbortController | undefined;
     #generation: AbortController = new AbortController();
     #unsubscribeReconnect: (() => void) | null = null;
     #unsubscribeOwnerClose: (() => void) | undefined;
@@ -232,6 +241,14 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return (
             AttachedEnvironmentHost.supported(client) &&
             client.hello.features.attachedReplicas === true
+        );
+    }
+
+    /** Whether this connection supports single-use sibling snapshots. */
+    public static replicaReservationsSupported(client: NexaClient): boolean {
+        return (
+            AttachedEnvironmentHost.replicasSupported(client) &&
+            client.hello.features.attachedReplicaReservations === true
         );
     }
 
@@ -284,10 +301,19 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             );
         }
         const { replicas: provider, ...serving } = options;
-        const { pdfText, pdfPage, excelText, mcpServers, ...base }: AttachEnvironmentParams =
-            definition;
+        const {
+            pdfText,
+            pdfPage,
+            excelText,
+            mcpServers,
+            replicaReservations,
+            ...base
+        }: AttachEnvironmentParams = definition;
         const offered: AttachEnvironmentParams = {
             ...base,
+            ...(replicaReservations === true && provider?.reservations !== undefined
+                ? { replicaReservations }
+                : {}),
             ...(mcpServers !== undefined && handlers.mcp !== undefined
                 ? { mcpServers: AttachedEnvironmentMcpOwner.snapshot(mcpServers) }
                 : {}),
@@ -307,6 +333,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             replication,
             options.key,
         );
+        const snapshotGreeting: HelloOk | undefined =
+            params.replicaReservations === true ? client.hello : undefined;
         const greeting: HelloOk | undefined = params.excelText === true ? client.hello : undefined;
         const environment: AttachedEnvironment = await client.call(
             Method.EnvironmentsAttach,
@@ -325,7 +353,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 host.#beginExcel(greeting, undefined);
             }
         }
-        if (offered.excelText === true || offered.mcpServers !== undefined) {
+        host.#beginSnapshots(snapshotGreeting);
+        if (
+            offered.excelText === true ||
+            offered.mcpServers !== undefined ||
+            offered.replicaReservations === true
+        ) {
             host.#mcp = mcp;
             host.#unsubscribeOwnerClose = client.onClose((): void => host.#endOwner());
         }
@@ -391,6 +424,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             excelText,
             mcpServers: _servers,
             replication: _declared,
+            replicaReservations,
             replicaOf,
             key: _key,
             roots,
@@ -430,6 +464,13 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 ? { excelText }
                 : {}),
             ...(replication === undefined ? {} : { replication }),
+            ...(replicaReservations === true &&
+            replication !== undefined &&
+            AttachedEnvironmentHost.replicaReservationsSupported(client) &&
+            (replicaOf === undefined ||
+                AttachedEnvironmentDispatch.of(client).reservationsAvailable(replicaOf))
+                ? { replicaReservations }
+                : {}),
             ...(replicas && replicaOf !== undefined ? { replicaOf } : {}),
         };
     }
@@ -494,6 +535,9 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
 
     #listen(): void {
         AttachedEnvironmentDispatch.of(this.#client).add(this.#environment.id, {
+            ...(this.#definition.replicaReservations === true
+                ? { reservationsAvailable: (): boolean => this.#snapshotsAvailable() }
+                : {}),
             ...(this.#definition.mcpServers === undefined
                 ? {}
                 : { mcp: (): AttachedEnvironmentMcpOwner | undefined => this.#mcp }),
@@ -524,10 +568,17 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         if (this.#serving.has(requestId)) {
             return undefined;
         }
-        const answered: AttachedEnvironmentResult | undefined = this.#answers.get(requestId);
-        const signal: AbortSignal = this.#generation.signal;
+        const snapshot: boolean =
+            operation.kind === 'materialize' ||
+            operation.kind === 'releaseReservation' ||
+            (operation.kind === 'replicate' && operation.reserve === true);
+        const answered: AttachedEnvironmentResult | undefined = snapshot
+            ? undefined
+            : this.#answers.get(requestId);
+        const signal: AbortSignal =
+            (snapshot ? this.#snapshotLifetime : undefined)?.signal ?? this.#generation.signal;
         return answered === undefined
-            ? this.#serve(requestId, operation, signal)
+            ? this.#serve(requestId, operation, signal, snapshot)
             : this.#respond(requestId, answered, signal).then((): void => undefined);
     }
 
@@ -565,6 +616,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             );
             const greeting: HelloOk | undefined =
                 params.excelText === true ? this.#client.hello : undefined;
+            const snapshotGreeting: HelloOk | undefined =
+                params.replicaReservations === true ? this.#client.hello : undefined;
             const attaching: Promise<AttachedEnvironment> = this.#client.call(
                 Method.EnvironmentsAttach,
                 params,
@@ -572,6 +625,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             const excel: ExcelAttachment | undefined =
                 greeting === undefined ? undefined : this.#beginExcel(greeting, attaching);
             this.#environment = await attaching;
+            this.#beginSnapshots(snapshotGreeting);
             if (mcp?.active(this.#client) === true && !this.#lifetime.signal.aborted) {
                 this.#mcp = mcp;
             }
@@ -604,6 +658,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         requestId: string,
         operation: OrdinaryOperation,
         signal: AbortSignal,
+        snapshot: boolean,
     ): Promise<void> {
         const context: AttachedEnvironmentRequestContext = {
             signal,
@@ -620,21 +675,56 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             this.#serving.delete(requestId);
         }
         if (signal.aborted) {
+            if (result.kind === 'replica') {
+                await this.#discardUnclaimed(result);
+            }
             return;
         }
         const budget: number =
             this.#options.maximumFrameBytes ?? this.#client.hello.policy.maxPayloadBytes;
         const fitted: AttachedEnvironmentResult = AttachedEnvironmentResults.fit(result, budget);
-        if (this.#options.key !== undefined && result.kind !== 'replica') {
+        if (this.#options.key !== undefined && result.kind !== 'replica' && !snapshot) {
             this.#remember(requestId, fitted);
         }
         const accepted: boolean = await this.#respond(requestId, fitted, signal);
-        if (!accepted && result.kind === 'replica') {
-            await this.#discardUnclaimed(result.environment.id);
+        if (
+            result.kind === 'replica' &&
+            (!accepted || fitted.kind !== 'replica' || signal.aborted)
+        ) {
+            await this.#discardUnclaimed(result);
         }
     }
 
+    #beginSnapshots(greeting: HelloOk | undefined): void {
+        if (
+            greeting !== undefined &&
+            this.#client.connected &&
+            greeting === this.#client.hello &&
+            this.#environment.replicaReservations === true &&
+            !this.#lifetime.signal.aborted
+        ) {
+            this.#snapshotLifetime = new AbortController();
+        }
+    }
+
+    #snapshotsAvailable(): boolean {
+        return (
+            this.#snapshotLifetime !== undefined &&
+            this.#client.connected &&
+            AttachedEnvironmentHost.replicaReservationsSupported(this.#client)
+        );
+    }
+
     #endOwner(): void {
+        this.#snapshotLifetime?.abort();
+        this.#snapshotLifetime = undefined;
+        if (!this.#lifetime.signal.aborted && this.#replicas !== null) {
+            const releasing: Promise<void> = this.#releaseSnapshot();
+            this.#running.add(releasing);
+            void releasing.finally((): void => {
+                this.#running.delete(releasing);
+            });
+        }
         this.#mcp?.close();
         this.#mcp = undefined;
         this.#endExcel();
@@ -835,8 +925,20 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         }
     }
 
+    async #releaseSnapshot(reservation?: string): Promise<void> {
+        try {
+            await this.#replicas?.releaseReservation(reservation);
+        } catch (error: unknown) {
+            this.#report(error);
+        }
+    }
+
     /** Discards a replica whose answer Nexa did not take, so it never outlives its request. */
-    async #discardUnclaimed(replicaId: string): Promise<void> {
+    async #discardUnclaimed(result: AttachedEnvironmentReplicaResult): Promise<void> {
+        const replicaId: string = result.environment.id;
+        if (result.reservation !== undefined) {
+            await this.#releaseSnapshot(result.reservation);
+        }
         try {
             await this.#replicas?.discard({ kind: 'discard', replicaId });
         } catch (error: unknown) {
@@ -895,7 +997,11 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             case 'remove':
                 return this.#handlers.remove(operation, context);
             case 'replicate':
-                return this.#replicaService().replicate(operation, context);
+                return this.#replicaService(operation.reserve).replicate(operation, context);
+            case 'materialize':
+                return this.#replicaService(true).materialize(operation, context);
+            case 'releaseReservation':
+                return this.#replicaService(true).releaseReservation(operation.reservation);
             case 'promote':
                 return this.#replicaService().promote(operation, context);
             case 'discard':
@@ -904,7 +1010,13 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     }
 
     /** The replica service, which exists only when this environment declared replication. */
-    #replicaService(): AttachedEnvironmentReplicaService {
+    #replicaService(snapshot: boolean = false): AttachedEnvironmentReplicaService {
+        if (snapshot && !this.#snapshotsAvailable()) {
+            throw new AttachedEnvironmentFailure(
+                'unsupported',
+                'No snapshot grant for this source',
+            );
+        }
         if (this.#replicas === null) {
             throw new AttachedEnvironmentFailure(
                 'unsupported',

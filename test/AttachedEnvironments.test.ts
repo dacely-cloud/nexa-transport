@@ -36,6 +36,7 @@ import {
     type AttachedEnvironmentHandlers,
     type AttachedEnvironmentReplicaProvider,
     type AttachedEnvironmentReplicaSource,
+    type AttachedEnvironmentReplicaReservations,
     type AttachedEnvironmentRequestContext,
 } from '../src/environments/AttachedEnvironmentHost.js';
 import { AttachedEnvironmentResults } from '../src/environments/AttachedEnvironmentResults.js';
@@ -66,6 +67,7 @@ class EnvironmentGateway {
         excelText: boolean = false,
         roots: boolean = false,
         mcp: boolean = false,
+        reservations: boolean = false,
     ) {
         this.gateway = new TestGateway({
             ...hello,
@@ -74,6 +76,7 @@ class EnvironmentGateway {
                 attachedEnvironments: true,
                 ...(scoped ? { attachedScopedExec: true } : {}),
                 ...(replicas ? { attachedReplicas: true } : {}),
+                ...(reservations ? { attachedReplicaReservations: true } : {}),
                 ...(pdfText ? { attachedPdfText: true } : {}),
                 ...(pdfPage ? { attachedPdfPage: true } : {}),
                 ...(excelText ? { attachedExcelText: true } : {}),
@@ -94,6 +97,9 @@ class EnvironmentGateway {
                     platform: 'linux',
                     root: String(request.params['root']),
                     ...(replication === 'filesystem-v1' ? { replication } : {}),
+                    ...(request.params['replicaReservations'] === true
+                        ? { replicaReservations: true }
+                        : {}),
                     ...(typeof replicaOf === 'string' ? { replicaOf } : {}),
                 };
                 socket.send(JSON.stringify({ id: request.id, ok: true, result: environment }));
@@ -932,6 +938,179 @@ class FakeReplicas implements AttachedEnvironmentReplicaProvider<string> {
         return Promise.resolve();
     }
 }
+
+const snapshotId: string = 'reservation-' + 'a'.repeat(32);
+class SnapshotReplicas extends FakeReplicas {
+    public readonly released: string[] = [];
+    public ticket: string = snapshotId;
+    public readonly reservations: AttachedEnvironmentReplicaReservations<string> = {
+        materialize: (): Promise<AttachedEnvironmentReplicaSource<string>> =>
+            super.replicate({ kind: 'replicate', label: 'opened' }),
+        release: (reservation: string): Promise<void> => {
+            this.released.push(reservation);
+            return Promise.resolve();
+        },
+    };
+
+    public override async replicate(
+        operation: AttachedEnvironmentReplicate,
+    ): Promise<AttachedEnvironmentReplicaSource<string>> {
+        const copy: AttachedEnvironmentReplicaSource<string> = await super.replicate(operation);
+        return operation.reserve === true ? { ...copy, reservation: this.ticket } : copy;
+    }
+}
+
+describe('single-use sibling snapshots', (): void => {
+    const definition: AttachEnvironmentParams = {
+        name: 'Source',
+        platform: 'linux',
+        root: '/',
+        replicaReservations: true,
+    };
+    const reserve: AttachedEnvironmentReplicate = { kind: 'replicate', reserve: true };
+
+    async function start(advertise: boolean = true): Promise<EnvironmentGateway> {
+        peer = new EnvironmentGateway(false, true, false, false, false, false, false, advertise);
+        client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
+        return peer;
+    }
+
+    async function attach(
+        replicas: FakeReplicas,
+        optedIn: boolean = true,
+    ): Promise<AttachedEnvironmentHost> {
+        if (client === undefined) {
+            throw new Error('Missing gateway connection');
+        }
+        const { replicaReservations: _flag, ...ordinary }: AttachEnvironmentParams = definition;
+        return AttachedEnvironmentHost.attach(client, optedIn ? definition : ordinary, handlers(), {
+            replicas,
+        });
+    }
+
+    it.each([
+        [false, true, true],
+        [true, false, true],
+        [true, true, false],
+    ])(
+        'requires gateway, provider and source (%s, %s, %s)',
+        async (gateway: boolean, capable: boolean, offered: boolean): Promise<void> => {
+            const connection: EnvironmentGateway = await start(gateway);
+            const replicas: FakeReplicas = capable ? new SnapshotReplicas() : new FakeReplicas();
+            const host: AttachedEnvironmentHost = await attach(replicas, offered);
+            expect(connection.attachments[0]?.params).not.toHaveProperty('replicaReservations');
+            expect(
+                await connection.ask({
+                    environmentId: host.id,
+                    requestId: 'deny',
+                    operation: reserve,
+                }),
+            ).toMatchObject({ kind: 'error', code: 'unsupported' });
+            expect(replicas.made).toHaveLength(0);
+            await host.detach();
+        },
+    );
+
+    it('binds one snapshot to the source, keeps the child independent and consumes exactly once', async (): Promise<void> => {
+        const gateway: EnvironmentGateway = await start();
+        const replicas: SnapshotReplicas = new SnapshotReplicas();
+        const host: AttachedEnvironmentHost = await attach(replicas);
+        const other: AttachedEnvironmentHost = await attach(new SnapshotReplicas());
+        const environmentId: string = host.id;
+        const first: JsonValue = await gateway.ask({
+            environmentId,
+            requestId: 'copy',
+            operation: reserve,
+        });
+        expect(first).toMatchObject({ kind: 'replica', reservation: snapshotId });
+        expect(
+            await gateway.ask({ environmentId, requestId: 'again', operation: reserve }),
+        ).not.toHaveProperty('reservation');
+        await gateway.ask({
+            environmentId,
+            requestId: 'drop',
+            operation: { kind: 'discard', replicaId: replicaIdOf(first) },
+        });
+        const open = { kind: 'materialize', reservation: snapshotId } as const;
+        expect(
+            await gateway.ask({ environmentId: other.id, requestId: 'wrong', operation: open }),
+        ).toMatchObject({ kind: 'error', code: 'not-found' });
+        const results: JsonValue[] = await Promise.all(
+            ['a', 'b'].map((requestId: string): Promise<JsonValue> =>
+                gateway.ask({ environmentId, requestId, operation: open }),
+            ),
+        );
+        expect(results).toContainEqual(expect.objectContaining({ kind: 'replica' }));
+        expect(results).toContainEqual(
+            expect.objectContaining({ kind: 'error', code: 'not-found' }),
+        );
+        expect(replicas.made).toEqual(['copy-1', 'copy-2', 'copy-3 opened']);
+        await host.detach();
+        await other.detach();
+        expect(replicas.released).toEqual([]);
+    });
+
+    it('discards both provider resources when a successful response cannot fit', async (): Promise<void> => {
+        const gateway: EnvironmentGateway = await start();
+        if (client === undefined) {
+            throw new Error('Missing gateway connection');
+        }
+        const replicas: SnapshotReplicas = new SnapshotReplicas();
+        const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            client,
+            definition,
+            handlers(),
+            { replicas, maximumFrameBytes: 1100 },
+        );
+        expect(
+            await gateway.ask({ environmentId: host.id, requestId: 'tiny', operation: reserve }),
+        ).toMatchObject({ kind: 'error' });
+        await expect.poll((): readonly string[] => replicas.discarded).toEqual(['copy-1']);
+        expect(replicas.released).toEqual([snapshotId]);
+        await host.detach();
+    });
+
+    it.each(['release', 'detach', 'disconnect', 'refuse', 'invalid'])(
+        'frees unused snapshot once on %s',
+        async (action: string): Promise<void> => {
+            const gateway: EnvironmentGateway = await start();
+            const replicas: SnapshotReplicas = new SnapshotReplicas();
+            const host: AttachedEnvironmentHost = await attach(replicas);
+            gateway.accept = action !== 'refuse';
+            if (action === 'invalid') {
+                replicas.ticket = 'bad';
+            }
+            const result: JsonValue = await gateway.ask({
+                environmentId: host.id,
+                requestId: 'copy',
+                operation: reserve,
+            });
+            if (action === 'release') {
+                for (const requestId of ['first', 'duplicate']) {
+                    expect(
+                        await gateway.ask({
+                            environmentId: host.id,
+                            requestId,
+                            operation: { kind: 'releaseReservation', reservation: snapshotId },
+                        }),
+                    ).toMatchObject({ kind: 'done' });
+                }
+            } else if (action === 'disconnect') {
+                client?.close();
+            } else if (action === 'detach') {
+                await host.detach();
+            } else if (action === 'invalid') {
+                expect(result).toMatchObject({ kind: 'error' });
+            }
+            await expect
+                .poll((): readonly string[] => replicas.released)
+                .toEqual([replicas.ticket]);
+            await host.detach();
+            expect(replicas.released).toHaveLength(1);
+            expect(replicas.discarded).toEqual(['copy-1']);
+        },
+    );
+});
 
 describe('AttachedEnvironmentHost replicas', (): void => {
     it.each([true, false])(

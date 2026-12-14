@@ -158,6 +158,15 @@ replicated too), and answers Nexa with the attached view. It discards a copy whe
 Nexa did not accept the replicate answer (the request was cancelled), when the source is detached
 and after a reconnect, so no copy outlives its use. `host.replicaCount` counts the copies held.
 
+For an optional sibling from the same snapshot, set `replicaReservations: true` in the source
+definition and supply `reservations` on the provider. The host advertises this only on a compatible
+connection. A provider may return one opaque `reservation` when `operation.reserve` is true.
+Bound storage before returning it. Keep the identifier out of logs. The host can then ask
+`reservations.materialize` to open an independent copy of the saved state exactly once.
+Report a lost snapshot as unavailable. Never read the current source as a substitute.
+`reservations.release` frees unused state on cancellation, disconnect, refusal or detach and must
+accept repeated calls. Discarding the first copy leaves the snapshot available.
+
 Refuse with `AttachedEnvironmentFailure`: `unsupported` when the environment can never be copied,
 `unavailable` when it cannot be now. A failed `promote` must leave the source unchanged; when it
 could not be restored, throw `new AttachedEnvironmentFailure('failed', message, { partial: true })`.
