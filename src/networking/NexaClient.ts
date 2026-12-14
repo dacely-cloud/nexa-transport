@@ -3,6 +3,7 @@ import type {
     SessionWatcherParticipantsPage,
     SessionWatcherTick,
 } from 'nexa-protocol/gateway/HistoryTypes.js';
+import { EnvironmentResponseBudget } from './EnvironmentResponseBudget.js';
 import type { ClientConnection } from './ClientConnection.js';
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
@@ -428,6 +429,18 @@ export class NexaClient implements ClientConnection {
     readonly #inbound: InboundCapacity;
     readonly #uploads: Map<string, Uint8Array<ArrayBuffer>> = new Map();
     #uploadBytes: number = 0;
+    readonly #answers: EnvironmentResponseBudget = new EnvironmentResponseBudget(
+        (id: string, payload: string, size: number): void => {
+            try {
+                this.#sendPayload(payload, id, size);
+            } catch (error: unknown) {
+                this.#pending.reject(
+                    id,
+                    error instanceof Error ? error : new Error('Could not send answer'),
+                );
+            }
+        },
+    );
     #sending: boolean = false;
     #deliveryBytes: number = 0;
     #deliveries: number = 0;
@@ -1269,6 +1282,9 @@ export class NexaClient implements ClientConnection {
         }
         const id: string = String(++this.#nextId);
         const pending: Promise<JsonValue> = this.#pending.create(id, options, timeout, (): void => {
+            if (method === Method.EnvironmentsRespond) {
+                this.#answers.settle(id);
+            }
             const queued: Uint8Array<ArrayBuffer> | undefined = this.#uploads.get(id);
             if (queued !== undefined) {
                 this.#uploadBytes -= queued.byteLength;
@@ -1286,11 +1302,9 @@ export class NexaClient implements ClientConnection {
                           : null;
                 const payload: string | Uint8Array<ArrayBuffer> =
                     binary ?? JSON.stringify({ v: GatewayVersion.Current, id, method, params });
-                const payloadBytes: number =
-                    binary?.byteLength ??
-                    (typeof payload === 'string'
-                        ? new TextEncoder().encode(payload).length
-                        : payload.byteLength);
+                const encoded: Uint8Array =
+                    typeof payload === 'string' ? new TextEncoder().encode(payload) : payload;
+                const payloadBytes: number = encoded.byteLength;
                 const maxBytes: number = Math.min(
                     this.#options.maxMessageBytes ?? 16 * 1024 * 1024,
                     this.#hello?.policy.maxPayloadBytes ?? 64 * 1024,
@@ -1302,16 +1316,20 @@ export class NexaClient implements ClientConnection {
                     );
                 }
                 if (
-                    binary === null &&
-                    this.#socket.bufferedAmount + payloadBytes >
-                        (this.#hello?.policy.maxBufferedBytes ?? 16 * 1024 * 1024)
+                    method === Method.EnvironmentsRespond &&
+                    typeof payload === 'string' &&
+                    this.#hello?.policy.limits !== undefined
                 ) {
-                    throw new TransportError(
-                        TransportErrorCode.Limit,
-                        'Websocket outbound buffer is full',
+                    this.#answers.submit(
+                        id,
+                        payload,
+                        encoded,
+                        this.#hello.policy.limits,
+                        this.#hello.policy.maxBufferedBytes,
                     );
+                } else {
+                    this.#sendPayload(payload, id, payloadBytes);
                 }
-                this.#sendPayload(payload, id);
             } catch (error: unknown) {
                 this.#pending.reject(
                     id,
@@ -1334,7 +1352,7 @@ export class NexaClient implements ClientConnection {
         }
         return raw as ResultOf<M>;
     }
-    #sendPayload(payload: string | Uint8Array<ArrayBuffer>, id: string): void {
+    #sendPayload(payload: string | Uint8Array<ArrayBuffer>, id: string, size: number): void {
         if (!this.#pending.has(id)) {
             return;
         }
@@ -1342,6 +1360,15 @@ export class NexaClient implements ClientConnection {
             throw new TransportError(TransportErrorCode.Closed, 'Gateway socket is closing');
         }
         if (typeof payload === 'string') {
+            if (
+                this.#socket.bufferedAmount + size >
+                (this.#hello?.policy.maxBufferedBytes ?? 16 * 1024 * 1024)
+            ) {
+                throw new TransportError(
+                    TransportErrorCode.Limit,
+                    'Websocket outbound buffer is full',
+                );
+            }
             this.#socket.send(payload);
             return;
         }

@@ -903,10 +903,27 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             const answer: AttachedEnvironmentRespondResult = await this.#client.call(
                 Method.EnvironmentsRespond,
                 { requestId, result },
+                { signal },
             );
             return answer.accepted;
         } catch (error: unknown) {
             if (!signal.aborted && this.#client.connected) {
+                if (
+                    result.kind !== 'error' &&
+                    error instanceof TransportError &&
+                    error.code === TransportErrorCode.Limit
+                ) {
+                    await this.#respond(
+                        requestId,
+                        {
+                            kind: 'error',
+                            code: 'failed',
+                            message:
+                                'The environment answer exceeds the available transport budget',
+                        },
+                        signal,
+                    );
+                }
                 this.#report(error);
             }
             return false;

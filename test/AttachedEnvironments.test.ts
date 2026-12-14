@@ -23,6 +23,7 @@ import {
 } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 import { attachedEnvironmentMcpSize } from 'nexa-protocol/environments/AttachedEnvironmentMcp.js';
 import type { JsonObject, JsonValue } from 'nexa-protocol/json/JsonValue.js';
+import type { GatewayLimits } from 'nexa-protocol/gateway/GatewayLimits.js';
 import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import {
     environmentsAttachParams,
@@ -68,9 +69,11 @@ class EnvironmentGateway {
         roots: boolean = false,
         mcp: boolean = false,
         reservations: boolean = false,
+        limits?: GatewayLimits,
     ) {
         this.gateway = new TestGateway({
             ...hello,
+            ...(limits === undefined ? {} : { policy: { ...hello.policy, limits } }),
             features: {
                 ...hello.features,
                 attachedEnvironments: true,
@@ -532,6 +535,46 @@ describe('AttachedEnvironmentHost', (): void => {
             plain.close();
             await gateway.close();
         }
+    });
+
+    it('reports an oversized answer to the waiting operation without disconnecting or retrying the read', async (): Promise<void> => {
+        peer = new EnvironmentGateway(false, false, false, false, false, false, false, false, {
+            maxConnections: 20,
+            maxRequests: 20,
+            maxRequestsPerConnection: 10,
+            maxRequestsPerPrincipal: 10,
+            maxRequestBytes: 65536,
+            maxRequestBytesPerPrincipal: 32768,
+            maxStreams: 10,
+            maxStreamsPerConnection: 5,
+            maxStreamsPerPrincipal: 5,
+            maxSubscriptionsPerConnection: 10,
+            maxOutboundBytes: 65536,
+            handshakeTimeoutMs: 10000,
+        });
+        client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
+        let reads: number = 0;
+        const host: AttachedEnvironmentHost = await AttachedEnvironmentHost.attach(
+            client,
+            { name: 'Workspace', platform: 'linux', root: '/work' },
+            {
+                ...handlers(),
+                read: () => {
+                    reads++;
+                    return Promise.resolve({ kind: 'read', data: 'A'.repeat(8192) });
+                },
+            },
+        );
+        const result: JsonValue = await peer.ask({
+            environmentId: host.id,
+            requestId: 'read-large',
+            operation: { kind: 'read', path: '/work/example' },
+        });
+        expect(result).toMatchObject({ kind: 'error', code: 'failed' });
+        expect(reads).toBe(1);
+        expect(peer.answers).toHaveLength(1);
+        expect(client.connected).toBe(true);
+        await host.detach();
     });
 
     it('answers each operation through environments.respond', async (): Promise<void> => {
