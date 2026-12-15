@@ -89,6 +89,7 @@ type RequestListener = (data: AttachedEnvironmentRequestData) => void;
 /** Dispatch target and its current opt-in to scoped workbook reads. */
 interface RequestOwner {
     readonly listen: RequestListener;
+    readonly studioAvailable?: () => boolean;
     readonly mcp?: () => AttachedEnvironmentMcpOwner | undefined;
     readonly reservationsAvailable?: () => boolean;
     readonly excelAvailable?: () => boolean;
@@ -146,6 +147,11 @@ class AttachedEnvironmentDispatch {
         return this.#listeners.get(id)?.reservationsAvailable?.() === true;
     }
 
+    /** A replica may offer Studio only when its live source opted in on this connection. */
+    public studioAvailable(id: string): boolean {
+        return this.#listeners.get(id)?.studioAvailable?.() === true;
+    }
+
     /** The source authority on this client, if it offers Excel. */
     public excelOwner(id: string): (() => boolean) | undefined {
         return this.#listeners.get(id)?.excelAvailable;
@@ -195,6 +201,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
     readonly #running: Set<Promise<void>> = new Set();
     #environment: AttachedEnvironment;
     #verification: AttachEnvironmentParams['verification'];
+    #studioGreeting: HelloOk | undefined;
     #replicas: AttachedEnvironmentReplicaService | null = null;
     #snapshotLifetime: AbortController | undefined;
     #generation: AbortController = new AbortController();
@@ -283,6 +290,11 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return this.supported(client) && client.hello.features.attachedMcp === true;
     }
 
+    /** Whether the gateway accepts Linux owners offering their preinstalled Rustudio runtime. */
+    public static robloxStudioSupported(client: NexaClient): boolean {
+        return this.supported(client) && client.hello.features.attachedRobloxStudio === true;
+    }
+
     /**
      * Attaches an environment and starts answering its requests.
      *
@@ -336,6 +348,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         const snapshotGreeting: HelloOk | undefined =
             params.replicaReservations === true ? client.hello : undefined;
         const greeting: HelloOk | undefined = params.excelText === true ? client.hello : undefined;
+        const studio: HelloOk | undefined = params.robloxStudio === true ? client.hello : undefined;
         const environment: AttachedEnvironment = await client.call(
             Method.EnvironmentsAttach,
             params,
@@ -354,6 +367,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             }
         }
         host.#beginSnapshots(snapshotGreeting);
+        host.#studioGreeting = studio;
         if (
             offered.excelText === true ||
             offered.mcpServers !== undefined ||
@@ -423,6 +437,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             pdfPage,
             excelText,
             mcpServers: _servers,
+            robloxStudio,
             replication: _declared,
             replicaReservations,
             replicaOf,
@@ -436,6 +451,13 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return {
             ...base,
             ...(mcp === undefined ? {} : { mcpServers: mcp.servers }),
+            ...(robloxStudio === true &&
+            definition.platform === 'linux' &&
+            this.robloxStudioSupported(client) &&
+            (replicaOf === undefined ||
+                (replicas && AttachedEnvironmentDispatch.of(client).studioAvailable(replicaOf)))
+                ? { robloxStudio }
+                : {}),
             ...(roots !== undefined && declared ? { roots } : {}),
             ...(excluded !== undefined && roots !== undefined && declared ? { excluded } : {}),
             ...(key !== undefined &&
@@ -535,6 +557,12 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
 
     #listen(): void {
         AttachedEnvironmentDispatch.of(this.#client).add(this.#environment.id, {
+            ...(this.#definition.robloxStudio === true
+                ? {
+                      studioAvailable: (): boolean =>
+                          this.#client.connected && this.#studioGreeting === this.#client.hello,
+                  }
+                : {}),
             ...(this.#definition.replicaReservations === true
                 ? { reservationsAvailable: (): boolean => this.#snapshotsAvailable() }
                 : {}),
@@ -618,6 +646,8 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
                 params.excelText === true ? this.#client.hello : undefined;
             const snapshotGreeting: HelloOk | undefined =
                 params.replicaReservations === true ? this.#client.hello : undefined;
+            const studio: HelloOk | undefined =
+                params.robloxStudio === true ? this.#client.hello : undefined;
             const attaching: Promise<AttachedEnvironment> = this.#client.call(
                 Method.EnvironmentsAttach,
                 params,
@@ -625,6 +655,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
             const excel: ExcelAttachment | undefined =
                 greeting === undefined ? undefined : this.#beginExcel(greeting, attaching);
             this.#environment = await attaching;
+            this.#studioGreeting = studio;
             this.#beginSnapshots(snapshotGreeting);
             if (mcp?.active(this.#client) === true && !this.#lifetime.signal.aborted) {
                 this.#mcp = mcp;

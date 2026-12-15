@@ -70,6 +70,7 @@ class EnvironmentGateway {
         mcp: boolean = false,
         reservations: boolean = false,
         limits?: GatewayLimits,
+        studio: boolean = false,
     ) {
         this.gateway = new TestGateway({
             ...hello,
@@ -85,6 +86,7 @@ class EnvironmentGateway {
                 ...(excelText ? { attachedExcelText: true } : {}),
                 ...(mcp ? { attachedMcp: true } : {}),
                 ...(roots ? { attachedRoots: true } : {}),
+                ...(studio ? { attachedRobloxStudio: true } : {}),
             },
         });
         this.gateway.handler = (socket: WebSocket, request: Request): void => {
@@ -203,6 +205,59 @@ async function connect(
     client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
     return client;
 }
+
+describe('preinstalled Rustudio on attached Linux hosts', (): void => {
+    it.each([true, false])(
+        'negotiates only explicit owner grants with gateway support %s',
+        async (supported: boolean): Promise<void> => {
+            peer = new EnvironmentGateway(
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                undefined,
+                supported,
+            );
+            client = await NexaClient.connect({ url: await peer.gateway.url(), reconnect: false });
+            expect(AttachedEnvironmentHost.robloxStudioSupported(client)).toBe(supported);
+            const plain: AttachEnvironmentParams = {
+                name: 'Game',
+                platform: 'linux',
+                root: '/app',
+            };
+            const declared: AttachEnvironmentParams = { ...plain, robloxStudio: true };
+            expect(environmentsAttachParams(declared)).toBe(true);
+            expect(environmentsAttachParams({ ...plain, robloxStudio: false })).toBe(false);
+            await using old = await AttachedEnvironmentHost.attach(client, plain, handlers());
+            await using studio = await AttachedEnvironmentHost.attach(client, declared, handlers());
+            await using _other = await AttachedEnvironmentHost.attach(
+                client,
+                { ...declared, platform: 'macos' },
+                handlers(),
+            );
+            await using _refused = await AttachedEnvironmentHost.attach(
+                client,
+                { ...declared, replicaOf: old.id },
+                handlers(),
+            );
+            await using _permitted = await AttachedEnvironmentHost.attach(
+                client,
+                { ...declared, replicaOf: studio.id },
+                handlers(),
+            );
+            const grant: true | undefined = supported ? true : undefined;
+            expect(
+                peer.attachments.map(
+                    (request: Request): JsonValue | undefined => request.params['robloxStudio'],
+                ),
+            ).toEqual([undefined, grant, undefined, undefined, grant]);
+        },
+    );
+});
 
 const workbookOperation: AttachedEnvironmentExcelText = {
     kind: 'excel-text',
