@@ -197,14 +197,6 @@ export class NexaClient implements ClientConnection {
     public static browserRegion(): UserRegion | undefined {
         return BrowserRegion.read();
     }
-    /** Native focus receives bounded Unicode edits when the gateway advertises support. */
-    public get supportsRobloxTextEditing(): boolean {
-        return this.#hello?.features.robloxTextEditing === true;
-    }
-    /** Whether physical preview gestures can omit node ids and browser hit hints. */
-    public get supportsRobloxCoordinateInput(): boolean {
-        return this.#hello?.features.robloxCoordinateInput === true;
-    }
     /** Whether the gateway preserves the complete visible event stream. */
     public get supportsSessionHistory(): boolean {
         return this.#hello?.features.sessionHistory === true;

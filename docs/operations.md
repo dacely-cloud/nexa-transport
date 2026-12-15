@@ -82,46 +82,7 @@ parameters include `userId`.
 The SDK does not implement a checkout, invoice renderer, account credential
 vault, or free-credit grant. Those belong to the application/backend. Workflow usage retains its own reported billing evidence.
 
-## Roblox live previews, connections and telemetry
-
-`RobloxSceneXml.model` embeds a `NexaRuntime` visual replay adapter. Its mounted
-part copies are anchored with collision and touch response disabled, so captured
-poses remain stable under the destination place's gravity, including after the
-timeline ends. The authored native model and `NexaAuthor` retain their original
-physics settings for live game use. Keep the stored pack in ReplicatedStorage and
-mount replay copies explicitly; placing the original model in Workspace also
-activates its own authored behavior.
-
-`RobloxLiveStart` opens an authorized delivered `preview.roblox.live.json` attachment
-using its conversation and attachment IDs. The server reads the archived source and
-execution context; callers cannot override either with browser input.
-The server validates the descriptor and its explicit `executionContext`, server or
-client; older artifacts without that field use server.
-Malformed selectors are rejected. The selected side remains fixed for the session.
-Client execution supports eligible native LocalScripts and their original callbacks;
-it does not create players, replication or a connected client/server pair.
-
-Descriptors may include an `asset` selection with an `entry` and explicit `modules`
-containing canonical relative Lua/Luau `name` and `source` pairs. The codec validates
-and freezes these revisions: at most 64 files, 1 MiB per file and 2 MiB total, within
-the 4 MiB descriptor limit. Live execution and exports use the pinned revisions;
-the gateway rechecks current read grants for every selected path. Modules first
-required by a later callback use the same saved selection. Missing selected
-dependencies fail rather than falling back to newer workspace files.
-
-When the producer supplies `assetEntry` and `assetModules` to `roblox_preview`, the
-Studio pack includes a real `NexaAsset` ModuleScript and its selected sources.
-`require(pack.NexaAsset)` returns the authored API, including original callbacks
-and lifecycle methods. Relative requires use a local resolver to actual
-ModuleScripts; standard instance requires, caching and yields remain native.
-`NexaRuntime` remains the observation replay adapter, and `NexaAuthor` preserves
-the preview harness. This optional source selection does not reconstruct missing
-callbacks from earlier recordings or supply capture helpers in Studio.
-
-`RobloxLiveStep` advances the retained VM and forwards user input. `RobloxLiveExport`
-returns the current native Studio model, including authored script Source.
-`RobloxLiveClose` releases the session. Handles stay scoped to their original authorized
-connection and conversation. Dispose them when the preview unmounts.
+## Roblox connections and telemetry
 
 `RobloxCredentialsStatus` reports `connected` and `validated` without returning
 the account's key. `RobloxCredentialsSet` submits `{ apiKey }` to the authenticated

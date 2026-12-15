@@ -15,8 +15,8 @@ request, response and event types, wire enums and limits, the generated schema a
 its method, event and page validators, binary media framing, and the response codecs
 the clients below run. Import them from `nexa-protocol` at the module's path, for
 example `nexa-protocol/graphics/Graphic.js`, `nexa-protocol/redteam/RedTeamTypes.js`
-or `nexa-protocol/design/DesignRequests.js`. Feature logic such as design editing,
-Roblox preview rendering and workflow graph tooling is not part of this SDK.
+or `nexa-protocol/design/DesignRequests.js`. Applications handle design editing and
+workflow graphs.
 
 ## Client, chat, and media
 
