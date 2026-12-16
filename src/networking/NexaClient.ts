@@ -19,10 +19,6 @@ import type {
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import { SessionHistoryReader } from './SessionHistoryReader.js';
 import { SessionArchiveRequests } from './SessionArchiveRequests.js';
-import { EmotionWatches } from './EmotionWatches.js';
-import { resolveBridgeInput } from 'nexa-protocol/toolsearch/BridgeInput.js';
-import type { TurnEventData } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
-import type { EmotionalSnapshot } from 'nexa-protocol/self/EmotionTypes.js';
 import type { SessionHistoryRecord } from 'nexa-protocol/gateway/HistoryTypes.js';
 import { DataUploadClient } from './DataUploadClient.js';
 import type { DataUploadOptions } from '../interface/DataUploadOptions.js';
@@ -169,43 +165,6 @@ export class NexaClient implements ClientConnection {
             case RedTeamMethod.Update:
                 return this.call(Method.RedteamUpdate, RedTeamRequestCodec.update(params), options);
         }
-    }
-    readonly #emotionalWatches: EmotionWatches = new EmotionWatches({
-        read: (agentId: string | undefined, signal: AbortSignal): Promise<EmotionalSnapshot> =>
-            this.emotions(agentId, { signal }),
-        notify: (operation: () => void): void => this.#notify(operation),
-    });
-
-    /** Whether the authenticated gateway advertises private emotional state reads. */
-    public get supportsEmotions(): boolean {
-        return (
-            this.connected && this.#hello?.features.methods.includes(Method.SelfEmotions) === true
-        );
-    }
-
-    /** Shares live emotional reads across views; release on unmount. Refreshes after reactions, completion, reconnect and every 30 idle seconds. */
-    public subscribeEmotions(
-        listener: (snapshot: EmotionalSnapshot) => void,
-        onError: (error: Error) => void,
-        agentId?: string,
-    ): () => void {
-        if (!this.connected) {
-            throw new TransportError(TransportErrorCode.Closed, 'Client is not connected');
-        }
-        if (!this.supportsEmotions) {
-            throw new TransportError(
-                TransportErrorCode.Protocol,
-                'Emotional state subscriptions require an updated connected Nexa gateway',
-            );
-        }
-        return this.#emotionalWatches.subscribe(agentId, { state: listener, error: onError });
-    }
-    /** Read Nexa's current mood, emotions and private relationship toward this authenticated user. */
-    public emotions(
-        agentId?: string,
-        options: CallOptions = {},
-    ): Promise<ResultOf<Method.SelfEmotions>> {
-        return this.call(Method.SelfEmotions, agentId === undefined ? {} : { agentId }, options);
     }
     /** Browser locale and timezone hints; returns undefined in server environments. */
     public static browserRegion(): UserRegion | undefined {
@@ -1685,7 +1644,6 @@ export class NexaClient implements ClientConnection {
             throw materializeError(new Error('Non-monotonic event sequence'));
         }
         if (seq !== this.#sequence + 1n) {
-            this.#emotionalWatches.refresh();
             for (const listener of this.#gaps) {
                 this.#notify((): void => {
                     listener({ expected: this.#sequence + 1n, received: seq });
@@ -1700,34 +1658,6 @@ export class NexaClient implements ClientConnection {
             this.#challenge = frame['data'];
             this.#wake?.();
             return;
-        }
-        if (
-            this.#emotionalWatches.active &&
-            (frame['event'] === EventName.TurnEnd || frame['event'] === EventName.TurnEvent)
-        ) {
-            const eventName: typeof EventName.TurnEnd | typeof EventName.TurnEvent = frame['event'];
-            if (eventName === EventName.TurnEnd && isEventData(eventName, frame['data'])) {
-                this.#emotionalWatches.refresh();
-            } else if (
-                eventName === EventName.TurnEvent &&
-                isRecord(frame['data']) &&
-                isRecord(frame['data']['event']) &&
-                frame['data']['event']['type'] === 'tool-finish' &&
-                isEventData(eventName, frame['data'])
-            ) {
-                const event: TurnEventData['event'] = frame['data'].event;
-                if (
-                    event.type === 'tool-finish' &&
-                    (event.outcome.call.name === 'self_emotion' ||
-                        (event.outcome.call.name === 'tool_call' &&
-                            resolveBridgeInput({
-                                name: event.outcome.call.name,
-                                arguments: event.outcome.call.input,
-                            })?.name === 'self_emotion'))
-                ) {
-                    this.#emotionalWatches.refresh();
-                }
-            }
         }
         for (const listener of this.#events) {
             const event: GatewayEvent = { event: frame['event'], data: frame['data'], seq };
@@ -1828,7 +1758,6 @@ export class NexaClient implements ClientConnection {
         if (wasReady || this.#attempt > 0) {
             this.#scheduleReconnect(error);
         }
-        this.#emotionalWatches.pause(error);
         this.#notifyClose(error);
         if (this.#disposed) {
             this.#clearListeners();
@@ -1845,7 +1774,6 @@ export class NexaClient implements ClientConnection {
         }
     }
     #clearListeners(): void {
-        this.#emotionalWatches.clear();
         this.#subscriptions.clear();
         this.#closeListeners.clear();
         this.#events.clear();
@@ -1910,7 +1838,6 @@ export class NexaClient implements ClientConnection {
             this.#socket = this.#openSocket();
             opened = true;
             await this.#handshake();
-            this.#emotionalWatches.resume();
             for (const listener of this.#reconnectListeners) {
                 this.#notify(listener);
             }

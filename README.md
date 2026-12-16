@@ -40,7 +40,6 @@ Chat, tools, media, artifacts, and voice through the Nexa gateway.
 - [Memory testing and ownership](./docs/memory.md): cleanup guarantees, regression tests, and browser stress tests.
 - [Inline charts](./docs/graphics.md): the fenced chart block format, chart types, settings and live rendering.
 - [Client API](./docs/client.md): client methods, helpers, options, events, and errors.
-- [Emotional state](./docs/emotions.md): current mood, feelings and private relationships per user, with UI refresh examples.
 - [Package entry points](./docs/exports.md): every public runtime/type import and its contract.
 - [Session recovery](./docs/sessions.md): stream acceptance, cancellation/detachment, durable history, and lazy saved-file downloads.
 - [Runtime controls and integrations](./docs/operations.md): processes, scheduled jobs, wallets, Roblox, and administration.
