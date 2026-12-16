@@ -84,16 +84,16 @@
         "check:circular": "madge --circular --strict src test examples"
     },
     "devDependencies": {
-        "@types/node": "^26.6.11",
+        "@types/node": "^26.6.12",
         "@types/ws": "^8.18.2",
         "madge": "https://codeload.github.com/dacely-cloud/madge/tar.gz/87edd72ca05927d054d257dc698b1a493532dc8f",
-        "oxlint": "^1.95.0",
-        "oxlint-tsgolint": "^7.0.2008",
-        "prettier": "^3.10.1",
+        "oxlint": "^1.98.0",
+        "oxlint-tsgolint": "^7.0.2009",
+        "prettier": "^3.10.3",
         "typescript": "~7.0.2",
-        "vite": "^8.3.8",
+        "vite": "^8.4.4",
         "vitest": "^5.1.2",
-        "ws": "^8.23.0"
+        "ws": "^8.23.3"
     },
     "publishConfig": {
         "access": "public"
@@ -110,8 +110,8 @@
     ],
     "dependencies": {
         "meshoptimizer": "^1.3.0",
-        "nerva-connector-protocol": "https://codeload.github.com/dacely-cloud/nerva-connector-protocol/tar.gz/ba9f9030ba5edac5214052a0af8e5cb58dfc39da",
-        "nexa-protocol": "https://codeload.github.com/dacely-cloud/nexa-protocol/tar.gz/88cd90ecab62509c0a31a3b9ab6cdd709bd21f55"
+        "nerva-connector-protocol": "https://codeload.github.com/dacely-cloud/nerva-connector-protocol/tar.gz/533c8e066b7825c4ba45eda8e975d9b346b1b869",
+        "nexa-protocol": "https://codeload.github.com/dacely-cloud/nexa-protocol/tar.gz/c57919c5c65c299485851ffd9b535a3fe3be8935"
     },
     "madge": {
         "baseDir": ".",
