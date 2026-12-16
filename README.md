@@ -189,6 +189,21 @@ On gateways advertising `supportsArtifactShareList`, `listArtifactShares()`
 returns the authenticated owner's active links with their private targets and
 public descriptors.
 
+## Conversation sharing
+
+Conversations are private by default. On gateways advertising
+`supportsConversationShares`, pass `{ sessionId }` to `getConversationShare`,
+`setConversationShare`, `updateConversationShare`, or `rotateConversationShare`.
+
+Set `visibility: 'link'` to capture the conversation's displayed transcript and
+its saved files behind a public link. Anyone with the returned token can read
+that capture; messages sent later are not included until the owner calls
+`updateConversationShare`, which keeps the same token. Pass the token as the
+`conversation` query parameter on the site's `/share` page. Set
+`visibility: 'private'` to revoke access, or use `rotateConversationShare` to
+replace the token. `listConversationShares()` returns the authenticated owner's
+active links with their private targets and public descriptors.
+
 ## Streaming
 
 ```ts

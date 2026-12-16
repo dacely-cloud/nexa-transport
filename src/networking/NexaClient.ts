@@ -87,6 +87,20 @@ import type {
 } from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
 export { ArtifactShareVisibility } from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
 export { ArtifactSnapshotIdentity } from 'nexa-protocol/artifacts/ArtifactSnapshotIdentity.js';
+import type {
+    ConversationOwnedShare,
+    ConversationShareListResult,
+    ConversationShareSetParams,
+    ConversationShareStatus,
+    ConversationShareTarget,
+} from 'nexa-protocol/session/ConversationShareTypes.js';
+export type {
+    ConversationOwnedShare,
+    ConversationShareDescriptor,
+    ConversationShareSetParams,
+    ConversationShareStatus,
+    ConversationShareTarget,
+} from 'nexa-protocol/session/ConversationShareTypes.js';
 export type {
     ArtifactOwnedShare,
     ArtifactShareSetParams,
@@ -364,6 +378,69 @@ export class NexaClient implements ClientConnection {
         options: CallOptions = {},
     ): Promise<ArtifactShareStatus> {
         return this.call(Method.ArtifactsShareRotate, target, options);
+    }
+
+    /** Whether this connected gateway advertises every conversation sharing control. */
+    public get supportsConversationShares(): boolean {
+        const methods: readonly string[] | undefined = this.#hello?.features.methods;
+        return (
+            this.connected &&
+            methods?.includes(Method.SessionsShareGet) === true &&
+            methods.includes(Method.SessionsShareList) &&
+            methods.includes(Method.SessionsShareSet) &&
+            methods.includes(Method.SessionsShareUpdate) &&
+            methods.includes(Method.SessionsShareRotate)
+        );
+    }
+
+    /** Lists the authenticated owner's active conversation links. */
+    public async listConversationShares(
+        options: CallOptions = {},
+    ): Promise<readonly ConversationOwnedShare[]> {
+        const result: ConversationShareListResult = await this.call(
+            Method.SessionsShareList,
+            {},
+            options,
+        );
+        return result.shares;
+    }
+
+    /** Reads the sharing setting and any current link token of one owned conversation. */
+    public getConversationShare(
+        target: ConversationShareTarget,
+        options: CallOptions = {},
+    ): Promise<ConversationShareStatus> {
+        return this.call(Method.SessionsShareGet, target, options);
+    }
+
+    /**
+     * Publishes the conversation as it is now, or revokes its link.
+     *
+     * @remarks
+     * Link visibility captures the current transcript once; later messages are not shared until
+     * {@link updateConversationShare}. Private visibility immediately revokes the anonymous link.
+     */
+    public setConversationShare(
+        params: ConversationShareSetParams,
+        options: CallOptions = {},
+    ): Promise<ConversationShareStatus> {
+        return this.call(Method.SessionsShareSet, params, options);
+    }
+
+    /** Replaces a shared conversation's published transcript with its current state and keeps the link. */
+    public updateConversationShare(
+        target: ConversationShareTarget,
+        options: CallOptions = {},
+    ): Promise<ConversationShareStatus> {
+        return this.call(Method.SessionsShareUpdate, target, options);
+    }
+
+    /** Replaces a shared conversation's link token and revokes the previous token. */
+    public rotateConversationShare(
+        target: ConversationShareTarget,
+        options: CallOptions = {},
+    ): Promise<ConversationShareStatus> {
+        return this.call(Method.SessionsShareRotate, target, options);
     }
 
     /** Whether the gateway accepts explicitly selected reconstructed artifact bytes. */
