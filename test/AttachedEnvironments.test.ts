@@ -206,7 +206,7 @@ async function connect(
     return client;
 }
 
-describe('preinstalled Rustudio on attached Linux hosts', (): void => {
+describe('preinstalled Roblox editor on attached Linux hosts', (): void => {
     it.each([true, false])(
         'negotiates only explicit owner grants with gateway support %s',
         async (supported: boolean): Promise<void> => {

@@ -47,14 +47,14 @@ The first id in `attachedEnvironments` is the turn's workspace: its file and she
 there, starting at the environment's root. Further ids stay available to Maestro, which can place
 sub-agents on any of them.
 
-## Offer Rustudio on Linux
+## Offer the Roblox editor on Linux
 
-Set `robloxStudio: true` on the attachment definition only when the host has the Nexa fork at
-`/usr/local/bin/rustudio`, `/usr/bin/python3` and a writable workspace. The host must accept
+Set `robloxStudio: true` on the attachment definition only when the host has Nexa's Roblox editor
+at `/usr/local/bin/nexa-roblox-editor`, `/usr/bin/python3` and a writable workspace. The host must accept
 foreground commands with literal arguments and stdin, stat, rename and recursive cleanup.
 Check `AttachedEnvironmentHost.robloxStudioSupported(client)` for gateway support. Older gateways
 receive the ordinary attachment. Replicas must opt in individually and their source must also
-offer Rustudio. Keep the same grant and workspace when reconnecting with a key.
+offer the Roblox editor. Keep the same grant and workspace when reconnecting with a key.
 
 This capability covers local place editing and playtesting. Account access and publishing
 require separate authorization. Offer the user's Studio MCP server through `mcpServers` when

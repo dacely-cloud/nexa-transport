@@ -290,7 +290,7 @@ export class AttachedEnvironmentHost implements AsyncDisposable {
         return this.supported(client) && client.hello.features.attachedMcp === true;
     }
 
-    /** Whether the gateway accepts Linux owners offering their preinstalled Rustudio runtime. */
+    /** Whether the gateway accepts Linux owners offering their preinstalled Roblox editor. */
     public static robloxStudioSupported(client: NexaClient): boolean {
         return this.supported(client) && client.hello.features.attachedRobloxStudio === true;
     }
