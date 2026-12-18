@@ -101,3 +101,38 @@ describe('hello attachment acceptance', (): void => {
         ).rejects.toThrow('onAttachment must be a function');
     });
 });
+
+describe('delivered file downloads', (): void => {
+    it('declares that it fetches download paths and resolves one against its own gateway', async (): Promise<void> => {
+        gateway = new TestGateway();
+        const url: string = await gateway.url();
+        client = await NexaClient.connect({
+            url,
+            reconnect: false,
+            client: { id: 'app', version: '1', platform: 'web', attachmentDownloads: true },
+        });
+        const hello: Request | undefined = gateway.requests.find(
+            (request: Request): boolean => request.method === 'connect',
+        );
+        expect(hello?.params['client']).toMatchObject({ attachmentDownloads: true });
+        const token: string = 'A'.repeat(43);
+        const resolved: URL | undefined = client.downloadUrl({
+            id: 'file-1',
+            filename: 'clip.mp4',
+            mimeType: 'video/mp4',
+            byteLength: 4,
+            download: `/v1/files/${token}`,
+        });
+        const expected: URL = new URL(url);
+        expect(resolved?.href).toBe(`http://${expected.host}/v1/files/${token}`);
+        expect(
+            client.downloadUrl({
+                id: 'file-2',
+                filename: 'clip.mp4',
+                mimeType: 'video/mp4',
+                byteLength: 4,
+                download: '//elsewhere.example/v1/files/x',
+            }),
+        ).toBeUndefined();
+    });
+});

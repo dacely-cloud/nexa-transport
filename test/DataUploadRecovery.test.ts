@@ -9,7 +9,6 @@ import type {
     ConversationDataUpload,
     ConversationDataFile,
 } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
-import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import { TestGateway, hello, type Request } from './Support.js';
 import { uploadContext, failedUpload } from './support/UploadWireFixture.js';
 
@@ -52,7 +51,7 @@ it('resumes only the acknowledged original offset and never reads the preceding 
     const slices: MockInstance<Blob['slice']> = vi.spyOn(source, 'slice');
     let offset: number = 300000;
     gateway.handler = (socket: WebSocket, request: Request): void => {
-        let result: JsonValue;
+        let result: unknown;
         if (request.method === 'data.upload.start') {
             result = {
                 ...admission(source.size, offset, 'receiving'),

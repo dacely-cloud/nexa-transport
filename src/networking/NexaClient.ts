@@ -16,6 +16,7 @@ import type {
     SavedHistorySnapshot,
     SessionSnapshot,
 } from './ClientEvents.js';
+import type { DeliveredAttachment } from 'nexa-protocol/media/DeliveredAttachment.js';
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import { SessionHistoryReader } from './SessionHistoryReader.js';
 import { SessionArchiveRequests } from './SessionArchiveRequests.js';
@@ -272,6 +273,26 @@ export class NexaClient implements ClientConnection {
             cursor = page.nextCursor;
         } while (cursor !== undefined && remaining.size > 0);
         return participants;
+    }
+
+    /**
+     * The URL that serves a delivered file's bytes to a plain GET, or undefined without one.
+     *
+     * @remarks
+     * The path is resolved against this client's gateway, so it never names another host. The URL
+     * is itself the authorization: fetch it without credentials or a referrer, and keep it private.
+     * When the request fails, the file is still available from {@link NexaClient.downloadSessionFile}.
+     */
+    public downloadUrl(attachment: DeliveredAttachment): URL | undefined {
+        if (
+            attachment.download === undefined ||
+            !/^\/v1\/files\/[A-Za-z0-9_-]{43}$/u.test(attachment.download)
+        ) {
+            return undefined;
+        }
+        const origin: URL = new URL(this.#url.origin);
+        origin.protocol = origin.protocol === 'wss:' ? 'https:' : 'http:';
+        return new URL(attachment.download, origin);
     }
 
     /** Restores original archived bytes through the account-scoped gateway. */
@@ -706,6 +727,9 @@ export class NexaClient implements ClientConnection {
                               }),
                         acceptsAttachments:
                             this.#options.client?.acceptsAttachments ?? this.#attachments.size > 0,
+                        ...(this.#options.client?.attachmentDownloads === undefined
+                            ? {}
+                            : { attachmentDownloads: this.#options.client.attachmentDownloads }),
                     },
                 },
                 {},

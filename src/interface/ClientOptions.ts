@@ -16,6 +16,11 @@ export interface ClientIdentity {
     readonly workspace?: boolean;
     /** Overrides the hello's declaration that this client receives files the agent sends; see {@link ClientOptions.onAttachment}. */
     readonly acceptsAttachments?: boolean;
+    /**
+     * The application fetches delivered files from their `download` path, resolved with
+     * {@link NexaClient.downloadUrl}. Only then does the gateway send that path.
+     */
+    readonly attachmentDownloads?: boolean;
 }
 
 /** Browser and Node.js connection configuration. Credentials stay in memory. */
