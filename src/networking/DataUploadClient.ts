@@ -66,8 +66,8 @@ export class DataUploadClient {
             let published: ConversationDataFile | null = null;
             if (upload.state === 'receiving') {
                 const transfer: DataUploadTransfer | undefined = upload.transfer;
-                if (client.hello.features.httpDataUploads !== true || transfer === undefined) {
-                    throw new Error('File uploads require an updated NEXA gateway');
+                if (transfer === undefined) {
+                    throw new Error('The gateway offered no transfer for the upload bytes');
                 }
                 const started: ConversationDataUpload = upload;
                 options.onProgress?.(BigInt(started.offset), BigInt(length));

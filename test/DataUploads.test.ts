@@ -10,7 +10,7 @@ import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import type { DataUploadFailure } from '../src/networking/DataUploadFailure.js';
 import { NexaClient } from '../src/networking/NexaClient.js';
-import { TestGateway, hello, type HttpRequest, type Request } from './Support.js';
+import { TestGateway, type HttpRequest, type Request } from './Support.js';
 import {
     failedUpload,
     uploadContext,
@@ -65,10 +65,7 @@ async function partsGateway(
     byteLength: number,
     transfers: readonly DataUploadTransfer[],
 ): Promise<TestGateway> {
-    const peer: TestGateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, httpDataUploads: true },
-    });
+    const peer: TestGateway = new TestGateway();
     let starts: number = 0;
     peer.handler = (socket: WebSocket, request: Request): void => {
         const offer: DataUploadTransfer | undefined =
@@ -232,6 +229,56 @@ it('sends a part again after a retryable refusal and after a dropped connection'
     expect(stored).toBe(8);
 });
 
+it('sends a part again after an edge proxy answered with a broken-origin status and no gateway error', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 8, [uploadTransfer(4, 2)]);
+    gateway = peer;
+    const attempts: Map<number, number> = new Map();
+    let stored: number = 0;
+    peer.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        const offset: number = address(request).offset;
+        const attempt: number = (attempts.get(offset) ?? 0) + 1;
+        attempts.set(offset, attempt);
+        if (attempt === 1) {
+            response
+                .writeHead(offset === 0 ? 520 : 524, { 'content-type': 'text/html' })
+                .end('<html>origin error</html>');
+            return;
+        }
+        stored += request.body.length;
+        reply(response, 200, { id: uploadId, offset: String(stored) });
+    };
+    await connected().uploadData(new Blob([new Uint8Array(8)]), 'source.bin', {
+        context: uploadContext,
+        requestId: 'original',
+    });
+    expect([...attempts.entries()].toSorted()).toEqual([
+        [0, 2],
+        [4, 2],
+    ]);
+    expect(stored).toBe(8);
+});
+
+it('stops at a gateway refusal that is not retryable even with a server status', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 4, [uploadTransfer(4, 1)]);
+    gateway = peer;
+    let attempts: number = 0;
+    peer.httpHandler = (_request: HttpRequest, response: ServerResponse): void => {
+        attempts += 1;
+        reply(response, 500, {
+            error: { code: 'internal', message: 'storage refused the part', retryable: false },
+        });
+    };
+    expect(
+        await uploadFailureReason(
+            connected().uploadData(new Blob([new Uint8Array(4)]), 'source.bin', {
+                context: uploadContext,
+                requestId: 'original',
+            }),
+        ),
+    ).toContain('storage refused the part');
+    expect(attempts).toBe(1);
+});
+
 it('renews an expired capability once for every part in flight', async (): Promise<void> => {
     const expired: DataUploadTransfer = uploadTransfer(4, 2, 'a'.repeat(43));
     const fresh: DataUploadTransfer = uploadTransfer(4, 2, 'b'.repeat(43));
@@ -363,7 +410,7 @@ it('aborts parts in flight on cancellation and keeps the connection usable', asy
     expect(connected().connected).toBe(true);
 });
 
-it('refuses uploads on a gateway without HTTP parts and cleans up the started upload', async (): Promise<void> => {
+it('refuses a receiving upload that offers no transfer and cleans up the started upload', async (): Promise<void> => {
     const peer: TestGateway = new TestGateway();
     gateway = peer;
     client = await NexaClient.connect({ url: await peer.url(), reconnect: false });
@@ -387,6 +434,6 @@ it('refuses uploads on a gateway without HTTP parts and cleans up the started up
                 requestId: 'original',
             }),
         ),
-    ).toContain('updated NEXA gateway');
+    ).toContain('offered no transfer');
     expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadCancel]);
 });

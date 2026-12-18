@@ -29,10 +29,13 @@ export interface DataUploadPartsRequest {
  * @remarks
  * Each part body is a slice of the caller's Blob, so the bytes are read by the platform's HTTP stack
  * without a copy on the calling thread. A part is acknowledged only after the gateway made it
- * durable; progress counts acknowledged bytes. A part that failed in transit, or that the gateway
- * marks retryable, is sent again: parts are positional, so a repeat rewrites the same bytes. An
- * expired capability is renewed once for all parts in flight. The first other failure stops every
- * part.
+ * durable; progress counts acknowledged bytes. A part is sent again, at the same offset, when it
+ * failed in transit, when the gateway marks its refusal retryable, and when a proxy in front of the
+ * gateway answered with a timeout, overload or server status and no gateway error (an edge such as
+ * Cloudflare answers 520-530 when the origin connection broke). Parts are positional, so a repeat
+ * rewrites the same bytes, and a repeat of a part that already completed the upload answers with its
+ * outcome. An expired capability is renewed once for all parts in flight. The first other failure
+ * stops every part.
  */
 export class DataUploadParts {
     static readonly #maximumPartBytes: number = 64 * 1024 * 1024;
@@ -150,7 +153,9 @@ export class DataUploadParts {
             }
             if (
                 attempt < DataUploadParts.#attempts &&
-                (remote?.retryable === true || [429, 502, 503, 504].includes(response.status))
+                (remote?.retryable === true ||
+                    [429, 502, 503, 504].includes(response.status) ||
+                    (remote === undefined && DataUploadParts.#transient(response.status)))
             ) {
                 await this.#delay(DataUploadParts.#retryAfter(response, attempt));
                 continue;
@@ -217,6 +222,11 @@ export class DataUploadParts {
             clearTimeout(timer);
             this.#signal.removeEventListener('abort', stop);
         }
+    }
+
+    /** A status that a proxy or an overloaded gateway answers without having refused the part. */
+    static #transient(status: number): boolean {
+        return status === 408 || status === 429 || status >= 500;
     }
 
     static #backoff(attempt: number): number {

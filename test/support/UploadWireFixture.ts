@@ -2,11 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
-import type {
-    DataUpload,
-    DataUploadPosition,
-    DataUploadTransfer,
-} from 'nexa-protocol/analytics/DataUploadTypes.js';
+import type { DataUpload, DataUploadTransfer } from 'nexa-protocol/analytics/DataUploadTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import type { Request } from '../Support.js';
 
@@ -38,7 +34,6 @@ export function uploadedFile(filename: string, byteLength: number, path: string)
         id: uploadId,
         filename,
         byteLength: String(byteLength),
-        chunkBytes: '196608',
         context: { ...uploadContext },
         state: 'complete',
         offset: String(byteLength),
@@ -49,20 +44,16 @@ export function uploadedFile(filename: string, byteLength: number, path: string)
 /** Current closed replies remain distinct for admission, offsets, completion and cancellation. */
 export function uploadReply(
     request: Request,
-    value: DataUpload | DataUploadPosition,
+    value: DataUpload,
     transfer?: DataUploadTransfer,
 ): JsonValue {
     if (request.method === 'data.upload.cancel') {
         return { ok: true };
     }
-    if (!('filename' in value)) {
-        return { id: value.id, offset: value.offset };
-    }
     const common = {
         id: value.id,
         filename: value.filename,
         byteLength: value.byteLength,
-        chunkBytes: value.chunkBytes ?? '196608',
         context: { ...uploadContext },
     };
     if (request.method === 'data.upload.start') {

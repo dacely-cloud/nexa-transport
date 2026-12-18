@@ -10,7 +10,7 @@ import type {
     ConversationDataFile,
 } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import type { ServerResponse } from 'node:http';
-import { TestGateway, hello, type HttpRequest, type Request } from './Support.js';
+import { TestGateway, type HttpRequest, type Request } from './Support.js';
 import { uploadContext, failedUpload, uploadTransfer } from './support/UploadWireFixture.js';
 
 /** A current bounded metadata result never includes source bytes or permission overrides. */
@@ -23,7 +23,6 @@ function admission(
         id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
         filename: 'source.bin',
         byteLength: String(size),
-        chunkBytes: '196608',
         context: uploadContext,
         offset: String(offset),
         state,
@@ -40,10 +39,7 @@ function completed(size: number): ConversationDataFile {
 }
 
 it('resumes only the acknowledged original offset and never reads the preceding source slices again', async (): Promise<void> => {
-    const gateway: TestGateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, httpDataUploads: true },
-    });
+    const gateway: TestGateway = new TestGateway();
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
         reconnect: false,
@@ -87,10 +83,7 @@ it('resumes only the acknowledged original offset and never reads the preceding 
 });
 
 it('observes an already completed original without reading or sending any Blob bytes', async (): Promise<void> => {
-    const gateway: TestGateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, httpDataUploads: true },
-    });
+    const gateway: TestGateway = new TestGateway();
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
         reconnect: false,
@@ -131,10 +124,7 @@ it('observes an already completed original without reading or sending any Blob b
 });
 
 it('does not cancel or send bytes to a mismatched original returned by a malformed peer', async (): Promise<void> => {
-    const gateway: TestGateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, httpDataUploads: true },
-    });
+    const gateway: TestGateway = new TestGateway();
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
         reconnect: false,
@@ -173,10 +163,7 @@ it('does not cancel or send bytes to a mismatched original returned by a malform
 });
 
 it('keeps a publishing original uncertain without admitting another byte range or replacement identity', async (): Promise<void> => {
-    const gateway: TestGateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, httpDataUploads: true },
-    });
+    const gateway: TestGateway = new TestGateway();
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
         reconnect: false,
