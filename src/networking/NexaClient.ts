@@ -727,9 +727,6 @@ export class NexaClient implements ClientConnection {
                               }),
                         acceptsAttachments:
                             this.#options.client?.acceptsAttachments ?? this.#attachments.size > 0,
-                        ...(this.#options.client?.attachmentDownloads === undefined
-                            ? {}
-                            : { attachmentDownloads: this.#options.client.attachmentDownloads }),
                     },
                 },
                 {},

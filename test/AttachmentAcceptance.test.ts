@@ -103,18 +103,14 @@ describe('hello attachment acceptance', (): void => {
 });
 
 describe('delivered file downloads', (): void => {
-    it('declares that it fetches download paths and resolves one against its own gateway', async (): Promise<void> => {
+    it('resolves the download path of a delivered file against its own gateway', async (): Promise<void> => {
         gateway = new TestGateway();
         const url: string = await gateway.url();
         client = await NexaClient.connect({
             url,
             reconnect: false,
-            client: { id: 'app', version: '1', platform: 'web', attachmentDownloads: true },
+            client: { id: 'app', version: '1', platform: 'web', metadataOnlyAttachments: true },
         });
-        const hello: Request | undefined = gateway.requests.find(
-            (request: Request): boolean => request.method === 'connect',
-        );
-        expect(hello?.params['client']).toMatchObject({ attachmentDownloads: true });
         const token: string = 'A'.repeat(43);
         const resolved: URL | undefined = client.downloadUrl({
             id: 'file-1',

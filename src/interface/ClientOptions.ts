@@ -10,17 +10,15 @@ export interface ClientIdentity {
     readonly version: string;
     /** Runtime description for gateway operators. */
     readonly platform: string;
-    /** Opt into metadata-only live attachments; request originals with downloadSessionFile. */
+    /**
+     * Never receive a delivered file's bytes over the WebSocket: fetch them from the descriptor's
+     * `download` path with {@link NexaClient.downloadUrl}, or with downloadSessionFile once it expired.
+     */
     readonly metadataOnlyAttachments?: boolean;
     /** False skips background VM wake for stateless clients. It grants no execution authority. */
     readonly workspace?: boolean;
     /** Overrides the hello's declaration that this client receives files the agent sends; see {@link ClientOptions.onAttachment}. */
     readonly acceptsAttachments?: boolean;
-    /**
-     * The application fetches delivered files from their `download` path, resolved with
-     * {@link NexaClient.downloadUrl}. Only then does the gateway send that path.
-     */
-    readonly attachmentDownloads?: boolean;
 }
 
 /** Browser and Node.js connection configuration. Credentials stay in memory. */

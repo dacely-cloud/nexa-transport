@@ -56,7 +56,7 @@ The provider cannot be combined with API keys, pairing or device credentials.
 | `maxActiveStreams`   | `number`                                              | Active streaming-turn ceiling, including acknowledged turns; 64.                                             |
 | `signal`             | `AbortSignal`                                         | Cancels connection establishment. Use call/stream signals for subsequent operations.                         |
 
-`ClientIdentity` also accepts `acceptsAttachments?: boolean`, which overrides the hello's handler-based declaration for an application that always handles files the agent sends, or never does. It also accepts `metadataOnlyAttachments?: boolean`. Setting it to true requests metadata-only live file delivery on supporting gateways; use `downloadSessionFile` for the original bytes. It does not enable automatic previews or downloads.
+`ClientIdentity` also accepts `acceptsAttachments?: boolean`, which overrides the hello's handler-based declaration for an application that always handles files the agent sends, or never does. It also accepts `metadataOnlyAttachments?: boolean`. Setting it to true means the gateway never sends a delivered file's bytes over the WebSocket; fetch them from `client.downloadUrl(attachment)`, or with `downloadSessionFile` once that link has expired. It does not enable automatic previews or downloads.
 
 `CallOptions` has `timeoutMs` and `signal`. Pass it as the third argument of `call`. It controls local waiting, not transactional rollback on the server.
 

@@ -52,9 +52,11 @@ asset files use binary attachment delivery; they are not embedded in chat text.
 
 ## Metadata-only and saved-file reads
 
-Live delivery normally provides raw bytes through `onAttachment`. Supporting
-gateways accept `ClientOptions.client.metadataOnlyAttachments: true` to send live
-file metadata while keeping originals in the owned session. Session file listing
+Live delivery normally provides raw bytes through `onAttachment`. With
+`ClientOptions.client.metadataOnlyAttachments: true` the gateway sends no file
+bytes over the WebSocket: each live `attachment` event carries a `download` path
+that `client.downloadUrl(attachment)` resolves against the gateway for a plain
+GET, and the original stays in the owned session after that link expires. Session file listing
 and `resumeSession` are always metadata reads; they do not prefetch file contents.
 Call `downloadSessionFile(sessionId, attachmentId, signal?)` for a selected file,
 or use `Method.SessionsDownload` with the ordinary attachment listener. The SDK
