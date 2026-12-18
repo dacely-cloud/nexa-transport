@@ -4,18 +4,17 @@ import type {
     ConversationDataFile,
 } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
-import type { DataUploadPosition } from 'nexa-protocol/analytics/DataUploadTypes.js';
-import type { GatewayLimits } from 'nexa-protocol/gateway/GatewayLimits.js';
+import type { DataUploadTransfer } from 'nexa-protocol/analytics/DataUploadTypes.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { DataUploadOptions } from '../interface/DataUploadOptions.js';
-import { BinaryUploadSizing } from 'nexa-protocol/media/BinaryUploadSizing.js';
 import {
     DataUploadFailure,
     DataUploadFailureState,
     type DataUploadOriginal,
 } from './DataUploadFailure.js';
+import { DataUploadParts } from './DataUploadParts.js';
 
-/** Browser/Node bulk upload owns bounded slices, exact acknowledgments and one immutable conversation target. */
+/** Browser/Node bulk upload sends direct HTTP parts with exact acknowledgments to one immutable conversation target. */
 export class DataUploadClient {
     /** New byte admission never infers a target or uses a replacement identity after an uncertain response. */
     public static async upload(
@@ -64,51 +63,38 @@ export class DataUploadClient {
             if (upload.state === 'canceled') {
                 throw new Error('The original upload is canceled');
             }
+            let published: ConversationDataFile | null = null;
             if (upload.state === 'receiving') {
-                const limits: GatewayLimits | undefined = client.hello.policy.limits;
-                const budget: number | undefined =
-                    limits === undefined
-                        ? undefined
-                        : Math.min(
-                              limits.maxRequestBytes,
-                              limits.maxRequestBytesPerPrincipal ?? limits.maxRequestBytes,
-                          );
-                const chunkBytes: number = Math.min(
-                    this.#chunkBytes(upload.chunkBytes),
-                    Math.floor(client.hello.policy.maxPayloadBytes) - 1024,
-                    BinaryUploadSizing.chunkBytes(upload.id, budget),
-                );
-                if (chunkBytes < 1) {
-                    throw new Error('Gateway upload budget is too small');
+                const transfer: DataUploadTransfer | undefined = upload.transfer;
+                if (client.hello.features.httpDataUploads !== true || transfer === undefined) {
+                    throw new Error('File uploads require an updated NEXA gateway');
                 }
-                let offset: number = Number(BigInt(upload.offset));
-                options.onProgress?.(BigInt(offset), BigInt(length));
-                while (offset < length) {
-                    options.signal?.throwIfAborted();
-                    const bytes: Uint8Array = new Uint8Array(
-                        await source.slice(offset, offset + chunkBytes).arrayBuffer(),
-                    );
-                    const position: DataUploadPosition = await client.uploadChunk(
-                        upload.id,
-                        String(offset),
-                        bytes,
-                        options.signal === undefined ? {} : { signal: options.signal },
-                    );
-                    offset += bytes.length;
-                    if (position.id !== upload.id || position.offset !== String(offset)) {
-                        throw new Error('Gateway acknowledged an unexpected upload position');
-                    }
-                    options.onProgress?.(BigInt(offset), BigInt(length));
-                }
+                const started: ConversationDataUpload = upload;
+                options.onProgress?.(BigInt(started.offset), BigInt(length));
+                published = await DataUploadParts.send({
+                    origin: client.httpOrigin,
+                    source,
+                    uploadId: started.id,
+                    offset: Number(BigInt(started.offset)),
+                    transfer,
+                    renew: (): Promise<DataUploadTransfer> =>
+                        this.#renew(client, original, started, options.signal),
+                    onProgress: (uploaded: bigint): void => {
+                        options.onProgress?.(uploaded, BigInt(length));
+                    },
+                    signal: options.signal,
+                });
             }
-            const result: ConversationDataFile = await client.call(
-                Method.DataUploadFinish,
-                { id: upload.id },
-                {
-                    timeoutMs: 21600000,
-                    ...(options.signal === undefined ? {} : { signal: options.signal }),
-                },
-            );
+            const result: ConversationDataFile =
+                published ??
+                (await client.call(
+                    Method.DataUploadFinish,
+                    { id: upload.id },
+                    {
+                        timeoutMs: 21600000,
+                        ...(options.signal === undefined ? {} : { signal: options.signal }),
+                    },
+                ));
             if (
                 result.id !== upload.id ||
                 result.filename !== filename ||
@@ -142,6 +128,28 @@ export class DataUploadClient {
             );
         }
     }
+    /** Starting the same original again answers with the same upload and a fresh transfer. */
+    static async #renew(
+        client: ClientConnection,
+        original: DataUploadOriginal,
+        upload: ConversationDataUpload,
+        signal: AbortSignal | undefined,
+    ): Promise<DataUploadTransfer> {
+        const again: ConversationDataUpload = await client.call(
+            Method.DataUploadStart,
+            original,
+            signal === undefined ? {} : { signal },
+        );
+        if (
+            again.id !== upload.id ||
+            again.state !== 'receiving' ||
+            again.transfer === undefined ||
+            !this.#sameContext(again.context, upload.context)
+        ) {
+            throw new Error('Gateway did not renew the upload transfer');
+        }
+        return again.transfer;
+    }
     /** Comparison fields are public freshness commitments; server authorization remains independent. */
     static #sameContext(left: DataUploadContext, right: DataUploadContext): boolean {
         return (
@@ -149,16 +157,5 @@ export class DataUploadClient {
             left.selectionRevision === right.selectionRevision &&
             left.ownerSha256 === right.ownerSha256
         );
-    }
-    /** Current gateways must advertise their bounded chunk contract explicitly. */
-    static #chunkBytes(value: string | undefined): number {
-        if (value === undefined || !/^[1-9][0-9]{0,6}$/u.test(value)) {
-            throw new Error('Gateway advertised an invalid upload chunk size');
-        }
-        const bytes: number = Number(value);
-        if (bytes > 4 * 1024 * 1024) {
-            throw new Error('Gateway advertised an invalid upload chunk size');
-        }
-        return bytes;
     }
 }

@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
-import type { DataUpload, DataUploadPosition } from 'nexa-protocol/analytics/DataUploadTypes.js';
+import type {
+    DataUpload,
+    DataUploadPosition,
+    DataUploadTransfer,
+} from 'nexa-protocol/analytics/DataUploadTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import type { Request } from '../Support.js';
 
@@ -12,8 +16,42 @@ export const uploadContext: DataUploadContext = {
     selectionRevision: 'c'.repeat(64),
     ownerSha256: 'd'.repeat(64),
 };
+/** The id every upload fixture uses. */
+export const uploadId: string = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+/** A part endpoint offer for {@link uploadId}. */
+export function uploadTransfer(
+    partBytes: number,
+    parallelParts: number,
+    capability: string = 'c'.repeat(43),
+): DataUploadTransfer {
+    return {
+        path: `/v1/uploads/${uploadId}`,
+        capability,
+        partBytes: String(partBytes),
+        parallelParts,
+        expiresAtMs: String(Date.now() + 60_000),
+    };
+}
+/** A completed upload of `byteLength` bytes published at `path`. */
+export function uploadedFile(filename: string, byteLength: number, path: string): JsonValue {
+    return {
+        id: uploadId,
+        filename,
+        byteLength: String(byteLength),
+        chunkBytes: '196608',
+        context: { ...uploadContext },
+        state: 'complete',
+        offset: String(byteLength),
+        path,
+        sha256: null,
+    };
+}
 /** Current closed replies remain distinct for admission, offsets, completion and cancellation. */
-export function uploadReply(request: Request, value: DataUpload | DataUploadPosition): JsonValue {
+export function uploadReply(
+    request: Request,
+    value: DataUpload | DataUploadPosition,
+    transfer?: DataUploadTransfer,
+): JsonValue {
     if (request.method === 'data.upload.cancel') {
         return { ok: true };
     }
@@ -28,7 +66,12 @@ export function uploadReply(request: Request, value: DataUpload | DataUploadPosi
         context: { ...uploadContext },
     };
     if (request.method === 'data.upload.start') {
-        return { ...common, state: 'receiving', offset: '0' };
+        return {
+            ...common,
+            state: 'receiving',
+            offset: '0',
+            ...(transfer === undefined ? {} : { transfer: { ...transfer } }),
+        };
     }
     const path: string =
         'path' in value && typeof value.path === 'string' ? value.path : '/workspace/source.bin';

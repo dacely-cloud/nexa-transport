@@ -817,6 +817,10 @@ export class NexaClient implements ClientConnection {
         this.#subscriptions.delete(sessionId);
     }
 
+    /** HTTP origin of the connected gateway, which serves its direct HTTP routes such as upload parts. */
+    public get httpOrigin(): string {
+        return `${this.#url.protocol === 'wss:' ? 'https:' : 'http:'}//${this.#url.host}`;
+    }
     /** Negotiated identity, scopes, capabilities, limits, and initial agent snapshot. */
     public get hello(): HelloOk {
         if (this.#hello === null) {
@@ -1196,38 +1200,6 @@ export class NexaClient implements ClientConnection {
     public onSequenceGap(listener: (gap: SequenceGap) => void): () => void {
         return this.#disposed ? (): void => {} : subscribe(this.#gaps, listener);
     }
-    /** Sends a bounded disk upload chunk as raw bytes, preserving RPC acknowledgements and cancellation. */
-    public async uploadChunk(
-        uploadId: string,
-        offset: string,
-        bytes: Uint8Array,
-        options: CallOptions = {},
-    ): Promise<ResultOf<typeof Method.DataUploadChunk>> {
-        if (!this.connected) {
-            throw new TransportError(TransportErrorCode.Closed, 'Client is not connected');
-        }
-        if (
-            this.hello.features.binaryDataUploads !== true ||
-            !this.hello.features.methods.includes(Method.DataUploadChunk)
-        ) {
-            throw new TransportError(
-                TransportErrorCode.Protocol,
-                'Raw file uploads require an updated NEXA gateway',
-            );
-        }
-        try {
-            return await this.#call(
-                Method.DataUploadChunk,
-                { id: uploadId, offset, data: '' },
-                options,
-                (requestId: string): Uint8Array<ArrayBuffer> =>
-                    BinaryEnvelope.encodeUploadChunk(requestId, uploadId, offset, bytes),
-            );
-        } catch (error: unknown) {
-            rethrow(error);
-        }
-    }
-
     /** Uploads a large File/Blob to disk; pass its returned path to the agent for analysis. */
     public uploadData(
         source: Blob,

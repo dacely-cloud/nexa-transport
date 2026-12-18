@@ -9,8 +9,9 @@ import type {
     ConversationDataUpload,
     ConversationDataFile,
 } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
-import { TestGateway, hello, type Request } from './Support.js';
-import { uploadContext, failedUpload } from './support/UploadWireFixture.js';
+import type { ServerResponse } from 'node:http';
+import { TestGateway, hello, type HttpRequest, type Request } from './Support.js';
+import { uploadContext, failedUpload, uploadTransfer } from './support/UploadWireFixture.js';
 
 /** A current bounded metadata result never includes source bytes or permission overrides. */
 function admission(
@@ -41,7 +42,7 @@ function completed(size: number): ConversationDataFile {
 it('resumes only the acknowledged original offset and never reads the preceding source slices again', async (): Promise<void> => {
     const gateway: TestGateway = new TestGateway({
         ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
+        features: { ...hello.features, httpDataUploads: true },
     });
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
@@ -56,19 +57,19 @@ it('resumes only the acknowledged original offset and never reads the preceding 
             result = {
                 ...admission(source.size, offset, 'receiving'),
                 context: { ...uploadContext },
+                transfer: uploadTransfer(1024 * 1024, 4),
             };
-        } else if (request.method === 'data.upload.chunk') {
-            const bytes: unknown = request.params['data'];
-            if (!(bytes instanceof Uint8Array)) {
-                throw new Error('Expected exact native bytes');
-            }
-            expect(request.params['offset']).toBe(String(offset));
-            offset += bytes.length;
-            result = { id: admission(0, 0, 'receiving').id, offset: String(offset) };
         } else {
             result = { ...completed(source.size), context: { ...uploadContext } };
         }
         socket.send(JSON.stringify({ id: request.id, ok: true, result }));
+    };
+    gateway.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        expect(request.url).toContain(`/${String(offset)}?c=`);
+        offset += request.body.length;
+        response
+            .writeHead(200, { 'content-type': 'application/json' })
+            .end(JSON.stringify({ id: admission(0, 0, 'receiving').id, offset: String(offset) }));
     };
     try {
         const result: ConversationDataFile = await client.uploadData(source, 'source.bin', {
@@ -88,7 +89,7 @@ it('resumes only the acknowledged original offset and never reads the preceding 
 it('observes an already completed original without reading or sending any Blob bytes', async (): Promise<void> => {
     const gateway: TestGateway = new TestGateway({
         ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
+        features: { ...hello.features, httpDataUploads: true },
     });
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
@@ -132,7 +133,7 @@ it('observes an already completed original without reading or sending any Blob b
 it('does not cancel or send bytes to a mismatched original returned by a malformed peer', async (): Promise<void> => {
     const gateway: TestGateway = new TestGateway({
         ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
+        features: { ...hello.features, httpDataUploads: true },
     });
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
@@ -174,7 +175,7 @@ it('does not cancel or send bytes to a mismatched original returned by a malform
 it('keeps a publishing original uncertain without admitting another byte range or replacement identity', async (): Promise<void> => {
     const gateway: TestGateway = new TestGateway({
         ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
+        features: { ...hello.features, httpDataUploads: true },
     });
     const client: NexaClient = await NexaClient.connect({
         url: await gateway.url(),
@@ -220,11 +221,7 @@ it('keeps a publishing original uncertain without admitting another byte range o
         );
         expect(starts).toHaveLength(2);
         expect(starts[0]?.params).toEqual(starts[1]?.params);
-        expect(
-            gateway.requests.some(
-                (request: Request): boolean => request.method === 'data.upload.chunk',
-            ),
-        ).toBe(false);
+        expect(gateway.httpRequests).toEqual([]);
     } finally {
         client.close();
         await gateway.close();

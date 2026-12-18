@@ -1,10 +1,25 @@
-import { uploadContext, uploadReply, uploadFailureReason } from './support/UploadWireFixture.js';
-import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
+// SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+import type { ServerResponse } from 'node:http';
+import { afterEach, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
-import { NexaClient } from '../src/networking/NexaClient.js';
-import type { DataFile, DataUploadPosition } from 'nexa-protocol/analytics/DataUploadTypes.js';
+import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
+import type { DataUploadTransfer } from 'nexa-protocol/analytics/DataUploadTypes.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
-import { TestGateway, hello, type Request } from './Support.js';
+import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
+import type { DataUploadFailure } from '../src/networking/DataUploadFailure.js';
+import { NexaClient } from '../src/networking/NexaClient.js';
+import { TestGateway, hello, type HttpRequest, type Request } from './Support.js';
+import {
+    failedUpload,
+    uploadContext,
+    uploadedFile,
+    uploadFailureReason,
+    uploadId,
+    uploadReply,
+    uploadTransfer,
+} from './support/UploadWireFixture.js';
 
 let gateway: TestGateway | undefined;
 let client: NexaClient | undefined;
@@ -12,241 +27,353 @@ let client: NexaClient | undefined;
 afterEach(async (): Promise<void> => {
     client?.close();
     await gateway?.close();
-    vi.restoreAllMocks();
+    client = undefined;
+    gateway = undefined;
 });
 
-it('uploads bounded raw slices with exact offsets and acknowledged progress', async (): Promise<void> => {
-    gateway = new TestGateway({
+/** One part request as the gateway route reads it. */
+interface PartAddress {
+    readonly uploadId: string;
+    readonly offset: number;
+    readonly capability: string;
+}
+
+/** A part the test gateway holds before it answers. */
+interface HeldPart {
+    readonly request: HttpRequest;
+    readonly response: ServerResponse;
+}
+
+/** Reads the address of a part request, or fails the test on another path. */
+function address(request: HttpRequest): PartAddress {
+    const match: RegExpExecArray | null =
+        /^\/v1\/uploads\/([0-9a-f-]{36})\/([0-9]+)\?c=([A-Za-z0-9_-]+)$/u.exec(request.url);
+    if (match?.[1] === undefined || match[2] === undefined || match[3] === undefined) {
+        throw new Error(`Unexpected part request ${request.url}`);
+    }
+    return { uploadId: match[1], offset: Number(match[2]), capability: match[3] };
+}
+
+/** Answers a part with a JSON body. */
+function reply(response: ServerResponse, status: number, body: JsonValue): void {
+    response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+}
+
+/** A gateway that offers `transfers` from successive data.upload.start calls and answers the rest. */
+async function partsGateway(
+    filename: string,
+    byteLength: number,
+    transfers: readonly DataUploadTransfer[],
+): Promise<TestGateway> {
+    const peer: TestGateway = new TestGateway({
         ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
+        features: { ...hello.features, httpDataUploads: true },
     });
-    client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
-    const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(400_000).fill(237);
-    bytes[0] = 0;
-    bytes[bytes.length - 1] = 255;
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    const progress: bigint[] = [];
-    let position: bigint = 0n;
-    gateway.handler = (socket: WebSocket, request: Request): void => {
-        let result: DataFile | DataUploadPosition;
-        if (request.method === 'data.upload.chunk') {
-            const chunk: unknown = request.params['data'];
-            expect(chunk).toBeInstanceOf(Uint8Array);
-            if (!(chunk instanceof Uint8Array)) {
-                throw new Error('Upload was encoded into text');
-            }
-            expect(chunk.byteLength).toBeLessThanOrEqual(192 * 1024);
-            expect(request.params['offset']).toBe(String(position));
-            chunks.push(Uint8Array.from(chunk));
-            position += BigInt(chunk.byteLength);
-            result = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', offset: String(position) };
-        } else {
-            result = {
-                id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                filename: 'original.bin',
-                byteLength: String(bytes.length),
-                path: '/workspace/original.bin',
-            };
+    let starts: number = 0;
+    peer.handler = (socket: WebSocket, request: Request): void => {
+        const offer: DataUploadTransfer | undefined =
+            transfers[Math.min(starts, transfers.length - 1)];
+        if (request.method === 'data.upload.start') {
+            starts += 1;
         }
         socket.send(
-            JSON.stringify({ id: request.id, ok: true, result: uploadReply(request, result) }),
+            JSON.stringify({
+                id: request.id,
+                ok: true,
+                result: uploadReply(
+                    request,
+                    { id: uploadId, filename, byteLength: String(byteLength) },
+                    offer,
+                ),
+            }),
         );
     };
-    const encode: MockInstance<typeof globalThis.btoa> = vi.spyOn(globalThis, 'btoa');
-    const stored: DataFile = await client.uploadData(new Blob([bytes]), 'original.bin', {
-        context: uploadContext,
-        requestId: 'original',
-        onProgress: (loaded: bigint): void => {
-            progress.push(loaded);
+    client = await NexaClient.connect({ url: await peer.url(), reconnect: false });
+    return peer;
+}
+
+/** Methods the client called after its handshake. */
+function methods(peer: TestGateway): readonly string[] {
+    return peer.requests
+        .map((request: Request): string => request.method)
+        .filter((method: string): boolean => method !== 'connect');
+}
+
+/** The open test client. */
+function connected(): NexaClient {
+    if (client === undefined) {
+        throw new Error('Missing test client');
+    }
+    return client;
+}
+
+/** Orders acknowledged byte counts. */
+function ascending(left: bigint, right: bigint): number {
+    return left < right ? -1 : left > right ? 1 : 0;
+}
+
+it('sends parallel raw HTTP parts at exact offsets and takes the file from the completing part', async (): Promise<void> => {
+    const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(350_000);
+    for (let index: number = 0; index < bytes.length; index += 1) {
+        bytes[index] = index % 251;
+    }
+    const peer: TestGateway = await partsGateway('original.bin', bytes.length, [
+        uploadTransfer(100_000, 3),
+    ]);
+    gateway = peer;
+    const received: Uint8Array = new Uint8Array(bytes.length);
+    const held: HeldPart[] = [];
+    let stored: number = 0;
+    let answered: number = 0;
+    const answer = (part: HeldPart): void => {
+        received.set(part.request.body, address(part.request).offset);
+        stored += part.request.body.length;
+        answered += 1;
+        reply(part.response, 200, {
+            id: uploadId,
+            offset: String(stored),
+            ...(stored === bytes.length
+                ? {
+                      file: uploadedFile('original.bin', bytes.length, '/workspace/original.bin'),
+                  }
+                : {}),
+        });
+    };
+    /** Holds the first parts until three are in flight at once, so a sequential client never ends. */
+    peer.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        held.push({ request, response });
+        if (held.length === 3 || answered >= 3) {
+            for (const part of held.splice(0)) {
+                answer(part);
+            }
+        }
+    };
+    const progress: bigint[] = [];
+    const file: ConversationDataFile = await connected().uploadData(
+        new Blob([bytes]),
+        'original.bin',
+        {
+            context: uploadContext,
+            requestId: 'original',
+            onProgress: (loaded: bigint): void => {
+                progress.push(loaded);
+            },
         },
-    });
-    expect(stored.path).toBe('/workspace/original.bin');
-    expect(chunks).toHaveLength(3);
-    const restored: Uint8Array = new Uint8Array(await new Blob(chunks).arrayBuffer());
-    expect(restored).toEqual(bytes);
-    expect(progress).toEqual([0n, 196608n, 393216n, 400000n]);
-    expect(encode).not.toHaveBeenCalled();
+    );
+    expect(file.path).toBe('/workspace/original.bin');
+    expect(received).toEqual(bytes);
+    expect(
+        peer.httpRequests
+            .map((request: HttpRequest): number => address(request).offset)
+            .sort((left: number, right: number): number => left - right),
+    ).toEqual([0, 100_000, 200_000, 300_000]);
+    for (const part of peer.httpRequests) {
+        expect(part.method).toBe('POST');
+        expect(address(part).capability).toBe('c'.repeat(43));
+        expect(part.headers['content-type']).toBeUndefined();
+        expect(part.headers['authorization']).toBeUndefined();
+        expect(part.headers['cookie']).toBeUndefined();
+        expect(
+            Object.keys(part.headers).filter((name: string): boolean => name.startsWith('x-')),
+        ).toEqual([]);
+    }
+    expect(methods(peer)).toEqual([Method.DataUploadStart]);
+    expect(progress[0]).toBe(0n);
+    expect(progress.at(-1)).toBe(BigInt(bytes.length));
+    expect(progress).toEqual(progress.toSorted(ascending));
 });
 
-it('cancels a partial upload after an invalid acknowledgement and leaves the connection usable', async (): Promise<void> => {
-    gateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
+it('finishes over the connection when no part answered with the file', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 10, [uploadTransfer(4, 2)]);
+    gateway = peer;
+    let stored: number = 0;
+    peer.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        stored += request.body.length;
+        reply(response, 200, { id: uploadId, offset: String(stored) });
+    };
+    const file: ConversationDataFile = await connected().uploadData(
+        new Blob([new Uint8Array(10)]),
+        'source.bin',
+        { context: uploadContext, requestId: 'original' },
+    );
+    expect(file.state).toBe('complete');
+    expect(peer.httpRequests).toHaveLength(3);
+    expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadFinish]);
+});
+
+it('sends a part again after a retryable refusal and after a dropped connection', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 8, [uploadTransfer(4, 2)]);
+    gateway = peer;
+    const attempts: Map<number, number> = new Map();
+    let stored: number = 0;
+    peer.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        const offset: number = address(request).offset;
+        const attempt: number = (attempts.get(offset) ?? 0) + 1;
+        attempts.set(offset, attempt);
+        if (offset === 0 && attempt === 1) {
+            response.writeHead(503, { 'retry-after': '0' }).end('busy');
+            return;
+        }
+        if (offset === 4 && attempt === 1) {
+            response.socket?.destroy();
+            return;
+        }
+        stored += request.body.length;
+        reply(response, 200, { id: uploadId, offset: String(stored) });
+    };
+    await connected().uploadData(new Blob([new Uint8Array(8)]), 'source.bin', {
+        context: uploadContext,
+        requestId: 'original',
     });
-    client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
-    gateway.handler = (socket: WebSocket, request: Request): void => {
-        const result: DataFile | DataUploadPosition =
-            request.method === 'data.upload.chunk'
-                ? { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', offset: '0' }
-                : {
-                      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                      filename: 'source.bin',
-                      byteLength: '4',
-                      path: '/workspace/source.bin',
-                  };
-        socket.send(
-            JSON.stringify({ id: request.id, ok: true, result: uploadReply(request, result) }),
-        );
+    expect([...attempts.entries()].toSorted()).toEqual([
+        [0, 2],
+        [4, 2],
+    ]);
+    expect(stored).toBe(8);
+});
+
+it('renews an expired capability once for every part in flight', async (): Promise<void> => {
+    const expired: DataUploadTransfer = uploadTransfer(4, 2, 'a'.repeat(43));
+    const fresh: DataUploadTransfer = uploadTransfer(4, 2, 'b'.repeat(43));
+    const peer: TestGateway = await partsGateway('source.bin', 8, [expired, fresh]);
+    gateway = peer;
+    let stored: number = 0;
+    peer.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        if (address(request).capability === expired.capability) {
+            reply(response, 401, {
+                error: { code: 'auth', message: 'Upload capability expired', retryable: false },
+            });
+            return;
+        }
+        stored += request.body.length;
+        reply(response, 200, { id: uploadId, offset: String(stored) });
+    };
+    await connected().uploadData(new Blob([new Uint8Array(8)]), 'source.bin', {
+        context: uploadContext,
+        requestId: 'original',
+    });
+    expect(stored).toBe(8);
+    expect(methods(peer)).toEqual([
+        Method.DataUploadStart,
+        Method.DataUploadStart,
+        Method.DataUploadFinish,
+    ]);
+});
+
+it('stops every part and cancels the upload when a part is refused', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 8, [uploadTransfer(4, 2)]);
+    gateway = peer;
+    peer.httpHandler = (_request: HttpRequest, response: ServerResponse): void => {
+        reply(response, 403, {
+            error: {
+                code: 'forbidden',
+                message: 'This account can no longer upload; sign in again',
+                retryable: false,
+            },
+        });
     };
     expect(
         await uploadFailureReason(
-            client.uploadData(new Blob([new Uint8Array(4)]), 'source.bin', {
+            connected().uploadData(new Blob([new Uint8Array(8)]), 'source.bin', {
                 context: uploadContext,
                 requestId: 'original',
             }),
         ),
-    ).toContain('unexpected upload position');
-    expect(gateway.requests.at(-1)?.method).toBe(Method.DataUploadCancel);
-    expect(
-        gateway.requests.some(
-            (request: Request): boolean => request.method === 'data.upload.finish',
-        ),
-    ).toBe(false);
-    expect(client.connected).toBe(true);
+    ).toBe('This account can no longer upload; sign in again');
+    expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadCancel]);
+    expect(connected().connected).toBe(true);
 });
 
-it('negotiates 4 MB slices and transfers 80 MB in twenty acknowledged chunks', async (): Promise<void> => {
-    gateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
-    });
-    client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
-    const total: number = 80 * 1024 * 1024;
-    const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(total).fill(237);
-    const progress: bigint[] = [];
-    let offset: number = 0;
-    let count: number = 0;
-    gateway.handler = (socket: WebSocket, request: Request): void => {
-        let result: DataUploadPosition | DataFile;
-        if (request.method === 'data.upload.chunk') {
-            const chunk: unknown = request.params['data'];
-            if (!(chunk instanceof Uint8Array)) {
-                throw new Error('Upload was not binary');
-            }
-            expect(request.params['offset']).toBe(String(offset));
-            expect(chunk.byteLength).toBe(4 * 1024 * 1024);
-            expect(chunk.every((value: number): boolean => value === 237)).toBe(true);
-            offset += chunk.byteLength;
-            count += 1;
-            result = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', offset: String(offset) };
-        } else {
-            result = {
-                id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                filename: 'large.bin',
-                byteLength: String(total),
-                path: '/workspace/large.bin',
-                chunkBytes: String(4 * 1024 * 1024),
-            };
-        }
-        socket.send(
-            JSON.stringify({ id: request.id, ok: true, result: uploadReply(request, result) }),
-        );
+it('refuses a receipt for another upload and cancels', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 4, [uploadTransfer(4, 1)]);
+    gateway = peer;
+    peer.httpHandler = (_request: HttpRequest, response: ServerResponse): void => {
+        reply(response, 200, { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', offset: '4' });
     };
-    await client.uploadData(new Blob([bytes]), 'large.bin', {
-        context: uploadContext,
-        requestId: 'original',
-        onProgress: (loaded: bigint): void => {
-            progress.push(loaded);
-        },
-    });
-    expect(offset).toBe(total);
-    expect(count).toBe(20);
-    expect(progress).toHaveLength(21);
-    expect(progress[0]).toBe(0n);
-    expect(progress.at(-1)).toBe(BigInt(total));
+    expect(
+        await uploadFailureReason(
+            connected().uploadData(new Blob([new Uint8Array(4)]), 'source.bin', {
+                context: uploadContext,
+                requestId: 'original',
+            }),
+        ),
+    ).toContain('with another upload');
+    expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadCancel]);
 });
 
-it.each(['0', '-1', '4194305', '4e6', '004194304'])(
-    'refuses invalid chunk advertisement %s and cancels the upload',
-    async (chunkBytes: string): Promise<void> => {
-        gateway = new TestGateway({
-            ...hello,
-            features: { ...hello.features, binaryDataUploads: true },
-        });
-        client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
-        gateway.handler = (socket: WebSocket, request: Request): void => {
-            socket.send(
-                JSON.stringify({
-                    id: request.id,
-                    ok: true,
-                    result: uploadReply(request, {
-                        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                        filename: 'file.bin',
-                        byteLength: '1',
-                        chunkBytes,
-                    }),
-                }),
-            );
-        };
+it.each([
+    { ...uploadTransfer(4, 1), path: '/v1/uploads/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' },
+    uploadTransfer(64 * 1024 * 1024 + 1, 1),
+])(
+    'refuses a transfer offer for another upload or with oversized parts and cancels',
+    async (offer: DataUploadTransfer): Promise<void> => {
+        const peer: TestGateway = await partsGateway('source.bin', 4, [offer]);
+        gateway = peer;
         expect(
             await uploadFailureReason(
-                client.uploadData(new Blob([new Uint8Array(1)]), 'file.bin', {
+                connected().uploadData(new Blob([new Uint8Array(4)]), 'source.bin', {
                     context: uploadContext,
                     requestId: 'original',
                 }),
             ),
-        ).toContain('invalid upload chunk size');
-        expect(gateway.requests.at(-1)?.method).toBe(Method.DataUploadCancel);
-        expect(
-            gateway.requests.some(
-                (request: Request): boolean => request.method === 'data.upload.chunk',
-            ),
-        ).toBe(false);
+        ).toContain('invalid upload transfer');
+        expect(peer.httpRequests).toEqual([]);
+        expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadCancel]);
     },
 );
 
-it('fits negotiated binary slices inside a smaller advertised gateway frame budget', async (): Promise<void> => {
-    const budget: number = 1024 * 1024;
-    gateway = new TestGateway({
-        ...hello,
-        features: { ...hello.features, binaryDataUploads: true },
-        policy: { ...hello.policy, maxPayloadBytes: budget },
-    });
-    client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
-    let offset: number = 0;
-    let count: number = 0;
-    gateway.handler = (socket: WebSocket, request: Request): void => {
-        let result: DataUploadPosition | DataFile;
-        if (request.method === 'data.upload.chunk') {
-            const bytes: unknown = request.params['data'];
-            if (!(bytes instanceof Uint8Array)) {
-                throw new Error('Upload was not binary');
-            }
-            expect(bytes.length).toBeLessThanOrEqual(budget - 1024);
-            offset += bytes.length;
-            count += 1;
-            result = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', offset: String(offset) };
-        } else {
-            result = {
-                id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                filename: 'file.bin',
-                byteLength: String(2 * budget),
-                path: '/workspace/file.bin',
-                chunkBytes: String(4 * budget),
-            };
-        }
-        socket.send(
-            JSON.stringify({ id: request.id, ok: true, result: uploadReply(request, result) }),
-        );
+it.each([
+    { ...uploadTransfer(4, 1), capability: 'short' },
+    uploadTransfer(4, 0),
+    uploadTransfer(4, 17),
+])(
+    'refuses a malformed transfer offer at the reply schema without sending a part',
+    async (offer: DataUploadTransfer): Promise<void> => {
+        const peer: TestGateway = await partsGateway('source.bin', 4, [offer]);
+        gateway = peer;
+        expect(
+            await uploadFailureReason(
+                connected().uploadData(new Blob([new Uint8Array(4)]), 'source.bin', {
+                    context: uploadContext,
+                    requestId: 'original',
+                }),
+            ),
+        ).toContain('invalid result');
+        expect(peer.httpRequests).toEqual([]);
+    },
+);
+
+it('aborts parts in flight on cancellation and keeps the connection usable', async (): Promise<void> => {
+    const peer: TestGateway = await partsGateway('source.bin', 8, [uploadTransfer(4, 2)]);
+    gateway = peer;
+    const controller: AbortController = new AbortController();
+    peer.httpHandler = (): void => {
+        controller.abort();
     };
-    await client.uploadData(new Blob([new Uint8Array(2 * budget)]), 'file.bin', {
-        context: uploadContext,
-        requestId: 'original',
-    });
-    expect(count).toBe(3);
-    expect(offset).toBe(2 * budget);
+    const failure: DataUploadFailure = await failedUpload(
+        connected().uploadData(new Blob([new Uint8Array(8)]), 'source.bin', {
+            context: uploadContext,
+            requestId: 'original',
+            signal: controller.signal,
+        }),
+    );
+    expect(failure.uploadId).toBe(uploadId);
+    expect(failure.cause).toBe(controller.signal.reason);
+    expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadCancel]);
+    expect(connected().connected).toBe(true);
 });
 
-it('refuses raw uploads on an old gateway and cleans up the started upload', async (): Promise<void> => {
-    gateway = new TestGateway();
-    client = await NexaClient.connect({ url: await gateway.url(), reconnect: false });
-    gateway.handler = (socket: WebSocket, request: Request): void => {
+it('refuses uploads on a gateway without HTTP parts and cleans up the started upload', async (): Promise<void> => {
+    const peer: TestGateway = new TestGateway();
+    gateway = peer;
+    client = await NexaClient.connect({ url: await peer.url(), reconnect: false });
+    peer.handler = (socket: WebSocket, request: Request): void => {
         socket.send(
             JSON.stringify({
                 id: request.id,
                 ok: true,
                 result: uploadReply(request, {
-                    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                    id: uploadId,
                     filename: 'source.bin',
                     byteLength: '1',
                 }),
@@ -255,15 +382,11 @@ it('refuses raw uploads on an old gateway and cleans up the started upload', asy
     };
     expect(
         await uploadFailureReason(
-            client.uploadData(new Blob([new Uint8Array(1)]), 'source.bin', {
+            connected().uploadData(new Blob([new Uint8Array(1)]), 'source.bin', {
                 context: uploadContext,
                 requestId: 'original',
             }),
         ),
     ).toContain('updated NEXA gateway');
-    expect(gateway.requests.map((request: Request): string => request.method)).toEqual([
-        'connect',
-        Method.DataUploadStart,
-        Method.DataUploadCancel,
-    ]);
+    expect(methods(peer)).toEqual([Method.DataUploadStart, Method.DataUploadCancel]);
 });

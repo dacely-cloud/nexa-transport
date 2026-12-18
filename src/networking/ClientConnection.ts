@@ -11,6 +11,8 @@ import type { GatewayEvent } from './ClientEvents.js';
 export interface ClientConnection {
     readonly connected: boolean;
     readonly hello: HelloOk;
+    /** HTTP origin of the connected gateway, for its direct HTTP routes. */
+    readonly httpOrigin: string;
     /** Permanently close a corrupt stream connection and reject its pending requests. */
     close(): void;
     /** Validate parameters and results through the authenticated connection without replaying mutations. */
@@ -19,13 +21,6 @@ export interface ClientConnection {
         params: ParamsOf<M>,
         options?: CallOptions,
     ): Promise<ResultOf<M>>;
-    /** Send one bounded chunk using the connection's current negotiated binary capability. */
-    uploadChunk(
-        uploadId: string,
-        offset: string,
-        bytes: Uint8Array,
-        options?: CallOptions,
-    ): Promise<ResultOf<typeof Method.DataUploadChunk>>;
     /** Borrow a live event subscription and return its exact cancellation function. */
     onEvent(listener: (event: GatewayEvent) => void): () => void;
     /** Observe termination without taking ownership of reconnection or socket disposal. */

@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { AddressInfo } from 'node:net';
-import type { IncomingMessage } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AskResult } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type { HelloOk } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
@@ -45,8 +45,16 @@ export interface Request {
     readonly method: string;
     readonly params: Readonly<Record<string, JsonValue>>;
 }
-/** A real websocket peer with deliberately programmable responses. */
+/** One plain HTTP request received on the gateway's port, with its whole body. */
+export interface HttpRequest {
+    readonly method: string;
+    readonly url: string;
+    readonly headers: IncomingMessage['headers'];
+    readonly body: Buffer;
+}
+/** A real websocket peer, and plain HTTP on the same port, with deliberately programmable responses. */
 export class TestGateway {
+    readonly #http: Server;
     readonly #server: WebSocketServer;
     /** Captured request order. */
     public readonly requests: Request[] = [];
@@ -54,9 +62,35 @@ export class TestGateway {
     public readonly upgradeUrls: string[] = [];
     /** Handler used after the connect handshake. */
     public handler: (socket: WebSocket, request: Request) => void = (): void => {};
+    /** Captured plain HTTP requests in arrival order. */
+    public readonly httpRequests: HttpRequest[] = [];
+    /** Answers a plain HTTP request once its whole body arrived. */
+    public httpHandler: (request: HttpRequest, response: ServerResponse) => void = (
+        _request: HttpRequest,
+        response: ServerResponse,
+    ): void => {
+        response.writeHead(404).end();
+    };
     /** Opens an ephemeral loopback port. */
     public constructor(greeting: HelloOk = hello) {
-        this.#server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+        this.#http = createServer((incoming: IncomingMessage, response: ServerResponse): void => {
+            const chunks: Buffer[] = [];
+            incoming.on('data', (chunk: Buffer): void => {
+                chunks.push(chunk);
+            });
+            incoming.on('end', (): void => {
+                const request: HttpRequest = {
+                    method: incoming.method ?? '',
+                    url: incoming.url ?? '',
+                    headers: incoming.headers,
+                    body: Buffer.concat(chunks),
+                };
+                this.httpRequests.push(request);
+                this.httpHandler(request, response);
+            });
+        });
+        this.#http.listen(0, '127.0.0.1');
+        this.#server = new WebSocketServer({ server: this.#http });
         this.#server.on('connection', (socket: WebSocket, request: IncomingMessage): void => {
             this.upgradeUrls.push(request.url ?? '');
             socket.send(
@@ -97,12 +131,12 @@ export class TestGateway {
     }
     /** Waits for a usable endpoint. */
     public async url(): Promise<string> {
-        if (this.#server.address() === null) {
+        if (this.#http.address() === null) {
             await new Promise<void>((resolve): void => {
-                this.#server.once('listening', resolve);
+                this.#http.once('listening', resolve);
             });
         }
-        const address: AddressInfo | string | null = this.#server.address();
+        const address: AddressInfo | string | null = this.#http.address();
         if (address === null || typeof address === 'string') {
             throw new Error('Missing test address');
         }
@@ -115,6 +149,16 @@ export class TestGateway {
         }
         await new Promise<void>((resolve, reject): void => {
             this.#server.close((error?: Error): void => {
+                if (error !== undefined) {
+                    reject(error);
+                } else {
+                    resolve();
+                }
+            });
+        });
+        this.#http.closeAllConnections();
+        await new Promise<void>((resolve, reject): void => {
+            this.#http.close((error?: Error): void => {
                 if (error !== undefined) {
                     reject(error);
                 } else {
