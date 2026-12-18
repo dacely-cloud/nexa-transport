@@ -6,7 +6,7 @@ import type {
     ConversationRetryParams,
     ConversationRetryResult,
 } from 'nexa-protocol/gateway/ConversationTypes.js';
-import type { MaestroModelRef, MaestroPolicyView } from 'nexa-protocol/maestro/MaestroTypes.js';
+import type { MaestroPolicyView } from 'nexa-protocol/maestro/MaestroTypes.js';
 import type { TokenUsage } from 'nexa-protocol/providers/Types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
@@ -61,13 +61,12 @@ describe('Nexa websocket lifetimes', (): void => {
         expect(client.hello.features.methods).toContain(Method.MaestroPolicySet);
     });
 
-    it('round-trips opt-in Mutation Testing and Nuance Hunter policy preferences', async (): Promise<void> => {
+    it('round-trips the opt-in Nuance Hunter policy preference', async (): Promise<void> => {
         const connected: NexaClient = await connect();
         const peer: TestGateway | undefined = gateway;
         if (peer === undefined) {
             throw new Error('No peer');
         }
-        const mutationModel: MaestroModelRef = { provider: 'openai', model: 'fixture-reviewer' };
         const defaults: MaestroPolicyView = {
             policy: {
                 goal: 'best-result',
@@ -95,11 +94,9 @@ describe('Nexa websocket lifetimes', (): void => {
         peer.handler = (socket: WebSocket, request: Request): void => {
             let response: MaestroPolicyView = saved;
             if (request.method === 'maestro.policy.set') {
-                const value: MaestroModelRef | null = saved.revision === 0 ? mutationModel : null;
                 const policy: MaestroPolicyView['policy'] = {
                     ...defaults.policy,
-                    models: { ...defaults.policy.models, mutationModel: value },
-                    roles: { ...defaults.policy.roles, nuanceResearch: value === null },
+                    roles: { ...defaults.policy.roles, nuanceResearch: saved.revision !== 0 },
                 };
                 expect(request.params).toEqual({ policy, revision: saved.revision });
                 saved = {
@@ -110,28 +107,23 @@ describe('Nexa websocket lifetimes', (): void => {
                 response = saved;
             } else if (Object.hasOwn(request.params, 'nuanceResearch')) {
                 expect(request.method).toBe(Method.MaestroPolicyGet);
-                expect(request.params).toEqual({ mutationModel: true, nuanceResearch: true });
+                expect(request.params).toEqual({ nuanceResearch: true });
             } else {
                 expect(request.method).toBe(Method.MaestroPolicyGet);
                 expect(request.params).toEqual({});
                 response = {
                     ...saved,
-                    policy: {
-                        ...saved.policy,
-                        models: defaults.policy.models,
-                        roles: defaults.policy.roles,
-                    },
+                    policy: { ...saved.policy, roles: defaults.policy.roles },
                 };
             }
             socket.send(JSON.stringify({ id: request.id, ok: true, result: response }));
         };
-        const opts = { mutationModel: true, nuanceResearch: true } as const;
+        const opts = { nuanceResearch: true } as const;
         await expect(connected.call(Method.MaestroPolicyGet, opts)).resolves.toEqual(defaults);
-        for (const value of [mutationModel, null]) {
+        for (const research of [false, true]) {
             const policy: MaestroPolicyView['policy'] = {
                 ...saved.policy,
-                models: { ...saved.policy.models, mutationModel: value },
-                roles: { ...saved.policy.roles, nuanceResearch: value === null },
+                roles: { ...saved.policy.roles, nuanceResearch: research },
             };
             expect(
                 (
@@ -139,16 +131,14 @@ describe('Nexa websocket lifetimes', (): void => {
                         policy,
                         revision: saved.revision,
                     })
-                ).policy.models.mutationModel,
-            ).toEqual(value);
+                ).policy.roles.nuanceResearch,
+            ).toBe(research);
             const preferred: MaestroPolicyView = await connected.call(
                 Method.MaestroPolicyGet,
                 opts,
             );
-            expect(preferred.policy.models.mutationModel).toEqual(value);
-            expect(preferred.policy.roles.nuanceResearch).toBe(value === null);
+            expect(preferred.policy.roles.nuanceResearch).toBe(research);
             const legacy: MaestroPolicyView = await connected.call(Method.MaestroPolicyGet, {});
-            expect(legacy.policy.models).not.toHaveProperty('mutationModel');
             expect(legacy.policy.roles).not.toHaveProperty('nuanceResearch');
         }
     });
