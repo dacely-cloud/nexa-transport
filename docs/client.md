@@ -108,6 +108,8 @@ Image, video, and frame encoders require a non-empty MIME type. `document` uses 
 
 ## Voice helpers
 
+For [saved chat voice notes](streaming-voice.md#saved-chat-voice-notes), use `NexaMedia.voiceNote(wav)` to encode a recording and `NexaMedia.readVoiceNote(message)` to validate the final transcript and playback metadata.
+
 `startVoice(params?, options?)` returns the typed `VoiceStart` result. `stopVoice(callId, options?)` returns the typed `VoiceStop` result. `sendAudio(callId, bytes, options?)` sends mono PCM16 with the negotiated binary carrier and base64 fallback. `onAudio` reports `ReceivedAudio`; `onTranscript` reports `ReceivedTranscript { callId, text, final }`. Subscribe before starting voice. A non-final transcript replaces the current hypothesis; a final transcript settles one utterance. The helpers do not acquire microphones, resample, or play sound. See [streaming voice](streaming-voice.md).
 
 ## Events

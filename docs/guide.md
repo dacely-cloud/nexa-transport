@@ -366,7 +366,7 @@ Here `microphonePcm` is a `Uint8Array<ArrayBuffer>` produced by your audio captu
 
 Native NCAP `voice` output is a separate binary event field, decoded by `nativeEvent()`. Do not assume those bytes have the same framing as `voice.audio`; use the producing provider's format contract.
 
-There is no `NexaMedia.audio()` attachment helper or generic inbound audio-file block in this gateway contract. Audio-file transcription, speech synthesis, music generation, and audio downloads require a server tool/workflow; request those through normal agent messages and consume delivered artifacts. Live voice additionally requires server voice configuration and an authorized credential, including a personal API key.
+For recorded messages with playback and a final transcript, use [saved chat voice notes](streaming-voice.md#saved-chat-voice-notes). Speech synthesis and music generation require a server tool or workflow. Live voice additionally requires server voice configuration and an authorized credential, including a personal API key.
 
 ## Tools, skills, and approvals
 

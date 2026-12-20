@@ -2,6 +2,6 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 /** The established media package entry composes independent codecs and generation helpers. */
-export { NexaMedia, MeshoptDecoder } from './NexaMedia.js';
+export { NexaMedia, MeshoptDecoder, type VoiceNote } from './NexaMedia.js';
 export { NexaGeometry } from './NexaGeometry.js';
 export type { GeometryOptions, ImageGeometryOptions } from './NexaGeometry.js';

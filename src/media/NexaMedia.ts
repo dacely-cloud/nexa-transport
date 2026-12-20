@@ -2,11 +2,28 @@ import { BinaryChunks } from 'nexa-protocol/media/BinaryChunks.js';
 import type { ReceivedAttachment } from 'nexa-protocol/media/BinaryMedia.js';
 export { MeshoptDecoder } from 'meshoptimizer/decoder';
 import type { InboundAttachment } from 'nexa-protocol/gateway/AttachmentTypes.js';
-import type { WireTurnEvent } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
+import type { StreamAccepted } from 'nexa-protocol/gateway/ProtocolTypes.js';
+import type { Base64ByteSource } from 'nexa-protocol/media/interface/Base64ByteSource.js';
+import type {
+    SessionMessageData,
+    WireTurnEvent,
+} from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import type { NcapDelta } from 'nexa-protocol/ncap/DeltaTypes.js';
 import type { BinarySource } from 'nexa-protocol/providers/Types.js';
 import { native } from 'nexa-protocol/schema/Validators.js';
+/** Metadata shared by the stream acknowledgement, user message and saved history. */
+export interface VoiceNote {
+    /** Read with downloadSessionFile on the owning session. */
+    readonly attachmentId: string;
+    readonly byteLength: number;
+    readonly durationMs: number;
+    /** 64 normalized peaks, ordered from the beginning of the clip. */
+    readonly waveform: readonly number[];
+    /** Final transcript in the engine’s configured mode (clean by default). */
+    readonly transcript: string;
+}
+
 /** Creates protocol media blocks and decodes rich native payloads without platform imports. */
 export class NexaMedia {
     /** Creates a 3D upload using the gateway's file carrier; bytes determine the stored asset kind. */
@@ -95,6 +112,75 @@ export class NexaMedia {
             ...(title === undefined ? {} : { title }),
         };
     }
+    /** Send as the sole attachment of an empty message for server-side transcription. */
+    public static voiceNote(wav: Uint8Array): InboundAttachment {
+        const samples: number = (wav.byteLength - 44) / 4;
+        if (!Number.isInteger(samples) || samples < 320 || samples > 480_000) {
+            throw new RangeError('Voice notes require 320–480000 float32 samples');
+        }
+        const view: DataView = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+        if (
+            view.getUint32(0) !== 0x52494646 || // RIFF
+            view.getUint32(4, true) !== wav.byteLength - 8 ||
+            view.getUint32(8) !== 0x57415645 || // WAVE
+            view.getUint32(12) !== 0x666d7420 || // fmt
+            view.getUint32(16, true) !== 16 ||
+            view.getUint16(20, true) !== 3 ||
+            view.getUint16(22, true) !== 1 ||
+            view.getUint32(24, true) !== 16_000 ||
+            view.getUint32(28, true) !== 64_000 ||
+            view.getUint16(32, true) !== 4 ||
+            view.getUint16(34, true) !== 32 ||
+            view.getUint32(36) !== 0x64617461 || // data
+            view.getUint32(40, true) !== wav.byteLength - 44
+        ) {
+            throw new TypeError('Expected a mono 16 kHz float32 WAV with a 44-byte header');
+        }
+        return {
+            type: 'document',
+            title: 'voice-note.wav',
+            source: { kind: 'base64', mediaType: 'audio/wav', data: NexaMedia.base64(wav) },
+        };
+    }
+
+    /** Validates the optional server receipt even on protocol releases with extensible messages. */
+    public static readVoiceNote(message: StreamAccepted | SessionMessageData): VoiceNote | null {
+        if (!('voiceNote' in message) || message.voiceNote === undefined) {
+            return null;
+        }
+        const note: unknown = message.voiceNote;
+        if (
+            !isJsonRecord(note) ||
+            typeof note['attachmentId'] !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
+                note['attachmentId'],
+            ) ||
+            typeof note['byteLength'] !== 'number' ||
+            note['byteLength'] % 4 !== 0 ||
+            note['byteLength'] < 1324 ||
+            note['byteLength'] > 1_920_044 ||
+            note['durationMs'] !== Math.round((note['byteLength'] - 44) / 64) ||
+            typeof note['transcript'] !== 'string' ||
+            note['transcript'].length > 65_536 ||
+            !note['transcript'].trim() ||
+            !Array.isArray(note['waveform']) ||
+            note['waveform'].length !== 64 ||
+            !note['waveform'].every(
+                (peak: unknown): peak is number =>
+                    typeof peak === 'number' && peak >= 0 && peak <= 1,
+            )
+        ) {
+            throw new TypeError('Invalid voice note receipt');
+        }
+        return {
+            attachmentId: note['attachmentId'],
+            byteLength: note['byteLength'],
+            durationMs: note['durationMs'],
+            waveform: note['waveform'],
+            transcript: note['transcript'],
+        };
+    }
+
     /** Encodes one ordered frame; consecutive frames form one clip. */
     public static async videoFrame(
         blob: Blob,
@@ -170,11 +256,16 @@ export class NexaMedia {
     }
     /** Encodes PCM16 or another binary payload for a base64 protocol field. */
     public static base64(bytes: Uint8Array): string {
-        const chunks: string[] = [];
-        for (let offset: number = 0; offset < bytes.length; offset += 8192) {
-            chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 8192)));
+        const native: Base64ByteSource = bytes;
+        if (typeof native.toBase64 === 'function') {
+            return native.toBase64();
         }
-        return btoa(chunks.join(''));
+        // Align every non-final slice to base64 triplets so padding appears only at the end.
+        const chunks: string[] = [];
+        for (let offset: number = 0; offset < bytes.length; offset += 8190) {
+            chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + 8190))));
+        }
+        return chunks.join('');
     }
     /** Decodes a base64 protocol field into bytes for playback or saving. */
     public static fromBase64(value: string): Uint8Array<ArrayBuffer> {

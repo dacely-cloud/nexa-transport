@@ -24,3 +24,31 @@ unsubscribe();
 `startVoice()` returns `callId`, `sampleRate`, and `frameBytes`. Keep microphone queues bounded and await `sendAudio` admission. `onTranscript` maps `voice.event` kinds `interim` and `heard` to replaceable and finalized caller text. It excludes assistant speech and status events. Subscribe before opening the call so early revisions are observed. To receive those other events, use `client.on(EventName.VoiceEvent, listener)`.
 
 The SDK validates the new `interim` event at the gateway boundary. A disconnect does not replay microphone frames; reopen a call instead. `stopVoice` ends the call and cancels its remaining work, so wait for a final transcript before stopping if its last utterance must be retained.
+
+## Saved chat voice notes
+
+Use `NexaMedia.voiceNote` with a mono 16 kHz float32 WAV, a 44-byte header, and normalized samples in the range [-1, 1]. Accepted durations run from 20 ms to 30 s. Send it as the only attachment with an empty message. The SDK sends the original bytes over negotiated binary media. The server keeps the recording in the owning session and uses the final transcript as the user message.
+
+```ts
+import type { TurnStream } from 'nexa-transport/stream';
+import type { VoiceNote } from 'nexa-transport/media';
+
+declare const wav: Uint8Array;
+const turn: TurnStream = client.stream({
+    message: '',
+    attachments: [NexaMedia.voiceNote(wav)],
+});
+const note: VoiceNote | null = NexaMedia.readVoiceNote(await turn.accepted);
+if (note !== null) {
+    console.log(note.durationMs, note.waveform, note.transcript);
+}
+await turn.result;
+```
+
+`readVoiceNote` also accepts `session.message` data and saved input records' `data`. It returns `null` on ordinary messages and throws on invalid voice metadata. The 64 waveform peaks support rendering before playback. On play, call `client.downloadSessionFile(sessionId, note.attachmentId)` and use the returned WAV bytes. Nerva uses clean transcription by default. Set `--asr-transcript-mode verbatim` on the engine to preserve hesitations and repeated words. Render the transcript as returned.
+
+### Local verification
+
+After `npm run build`, `node script/voice-note.mjs` benchmarks client framing for 5 s and 30 s clips without a server. It checks the packed bytes on every iteration.
+
+To test a disposable Nexa gateway backed by Nerva and session storage, set `NEXA_VOICE_TEST_URL` to its `ws://127.0.0.1` address, `NEXA_VOICE_TEST_KEY` to its test credential, and `NERVA_ASR_EXPECT` to the exact expected transcript. Run `node script/check-voice-gateway.mjs recording.wav` with a recording in the format above. This creates a new conversation and saves the clip. It reconnects to check the history entry and compares the downloaded file byte for byte with the original.
