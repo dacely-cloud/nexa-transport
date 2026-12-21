@@ -47,7 +47,7 @@ export interface ClientOptions {
     readonly onAttachment?: (attachment: ReceivedAttachment) => void | Promise<void>;
     /** Deadline for opening and authenticating the connection; default 15000. */
     readonly connectTimeoutMs?: number;
-    /** Per-RPC response deadline; default 60000. */
+    /** Per-RPC response deadline. Defaults to 60 seconds, or 15 minutes for voice uploads and transcription. */
     readonly requestTimeoutMs?: number;
     /** Maximum inbound and outbound JSON frame bytes; default 16 MiB. */
     readonly maxMessageBytes?: number;

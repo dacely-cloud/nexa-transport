@@ -50,7 +50,7 @@ The provider cannot be combined with API keys, pairing or device credentials.
 | `onListenerError`    | `(error: Error) => void`                              | Receives exceptions thrown by application event callbacks.                                                   |
 | `onAttachment`       | `(file: ReceivedAttachment) => void \| Promise<void>` | Attachment handler registered before the first hello, so it declares `acceptsAttachments`.                   |
 | `connectTimeoutMs`   | `number`                                              | Connection and handshake deadline; 15,000 ms.                                                                |
-| `requestTimeoutMs`   | `number`                                              | Default RPC deadline; 60,000 ms.                                                                             |
+| `requestTimeoutMs`   | `number`                                              | Default RPC deadline of 60 seconds, or 15 minutes for a recorded voice message.                              |
 | `maxMessageBytes`    | `number`                                              | JSON frame limit; 16 MiB.                                                                                    |
 | `maxPendingRequests` | `number`                                              | In-flight RPC ceiling; 64.                                                                                   |
 | `maxActiveStreams`   | `number`                                              | Active streaming-turn ceiling, including acknowledged turns; 64.                                             |

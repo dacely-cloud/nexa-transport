@@ -32,15 +32,15 @@ function recording(samples: number): Buffer {
 
 const receipt: VoiceNote = {
     attachmentId: '3a888c94-b291-4cf4-8209-0666bd060e5e',
-    byteLength: 64_044,
-    durationMs: 1000,
+    byteLength: 1_984_044,
+    durationMs: 31_000,
     waveform: Array.from({ length: 64 }, (_: unknown, i: number): number => i / 64),
     transcript: 'Eh, uhm, I I mean yes.',
 };
 
 describe('chat voice notes', (): void => {
     it('preserves float samples over binary upload, acceptance, history and on-demand playback', async (): Promise<void> => {
-        const wav: Buffer = recording(16_000);
+        const wav: Buffer = recording(31 * 16_000);
         const gateway: TestGateway = new TestGateway({
             ...hello,
             features: { ...hello.features, binaryMedia: true },
@@ -143,10 +143,10 @@ describe('chat voice notes', (): void => {
         }
     });
     it('rejects unsupported recordings and accepts exact duration bounds', (): void => {
-        for (const samples of [320, 480_000]) {
+        for (const samples of [320, 480_000, 480_001, 9_600_000]) {
             expect(NexaMedia.voiceNote(recording(samples)).type).toBe('document');
         }
-        for (const samples of [319, 480_001]) {
+        for (const samples of [319, 9_600_001]) {
             expect(() => NexaMedia.voiceNote(recording(samples))).toThrow(RangeError);
         }
         const wav = recording(320);
@@ -156,10 +156,13 @@ describe('chat voice notes', (): void => {
     it('supports old servers and rejects invalid receipts', (): void => {
         const accepted = { runId: 'run', streamId: 'stream' };
         expect(NexaMedia.readVoiceNote(accepted)).toBeNull();
+        const maximum: VoiceNote = { ...receipt, byteLength: 38_400_044, durationMs: 600_000 };
+        expect(NexaMedia.readVoiceNote({ ...accepted, voiceNote: maximum })).toEqual(maximum);
         for (const change of [
             { attachmentId: '../file' },
             { durationMs: 99 },
             { byteLength: 64_045 },
+            { byteLength: maximum.byteLength + 4, durationMs: maximum.durationMs },
             { transcript: '' },
             { waveform: [2] },
             { waveform: receipt.waveform.map(() => -1) },

@@ -1297,7 +1297,15 @@ export class NexaClient implements ClientConnection {
         options: CallOptions,
         encodeBinary?: (requestId: string) => Uint8Array<ArrayBuffer>,
     ): Promise<JsonValue> {
-        const timeout: number = options.timeoutMs ?? this.#options.requestTimeoutMs ?? 60_000;
+        const attachment =
+            method === Method.AgentStream && 'attachments' in params
+                ? params.attachments?.[0]
+                : undefined;
+        const voiceNote = attachment?.type === 'document' && attachment.title === 'voice-note.wav';
+        const timeout: number =
+            options.timeoutMs ??
+            this.#options.requestTimeoutMs ??
+            (voiceNote ? 15 * 60_000 : 60_000);
         if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
             throw materializeError(new RangeError('Invalid request timeout'));
         }

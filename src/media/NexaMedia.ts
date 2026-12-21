@@ -2,6 +2,7 @@ import { BinaryChunks } from 'nexa-protocol/media/BinaryChunks.js';
 import type { ReceivedAttachment } from 'nexa-protocol/media/BinaryMedia.js';
 export { MeshoptDecoder } from 'meshoptimizer/decoder';
 import type { InboundAttachment } from 'nexa-protocol/gateway/AttachmentTypes.js';
+import { VoiceNoteLimits } from 'nexa-protocol/gateway/VoiceNoteLimits.js';
 import type { StreamAccepted } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import type { Base64ByteSource } from 'nexa-protocol/media/interface/Base64ByteSource.js';
 import type {
@@ -114,9 +115,13 @@ export class NexaMedia {
     }
     /** Send as the sole attachment of an empty message for server-side transcription. */
     public static voiceNote(wav: Uint8Array): InboundAttachment {
-        const samples: number = (wav.byteLength - 44) / 4;
-        if (!Number.isInteger(samples) || samples < 320 || samples > 480_000) {
-            throw new RangeError('Voice notes require 320–480000 float32 samples');
+        const samples: number = (wav.byteLength - VoiceNoteLimits.headerBytes) / 4;
+        if (
+            !Number.isInteger(samples) ||
+            samples < VoiceNoteLimits.minSamples ||
+            samples > VoiceNoteLimits.maxSamples
+        ) {
+            throw new RangeError('Voice notes must be between 20 ms and 10 minutes');
         }
         const view: DataView = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
         if (
@@ -158,7 +163,7 @@ export class NexaMedia {
             typeof note['byteLength'] !== 'number' ||
             note['byteLength'] % 4 !== 0 ||
             note['byteLength'] < 1324 ||
-            note['byteLength'] > 1_920_044 ||
+            note['byteLength'] > VoiceNoteLimits.maxBytes ||
             note['durationMs'] !== Math.round((note['byteLength'] - 44) / 64) ||
             typeof note['transcript'] !== 'string' ||
             note['transcript'].length > 65_536 ||

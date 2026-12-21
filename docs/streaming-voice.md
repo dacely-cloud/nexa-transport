@@ -27,7 +27,7 @@ The SDK validates the new `interim` event at the gateway boundary. A disconnect 
 
 ## Saved chat voice notes
 
-Use `NexaMedia.voiceNote` with a mono 16 kHz float32 WAV, a 44-byte header, and normalized samples in the range [-1, 1]. Accepted durations run from 20 ms to 30 s. Send it as the only attachment with an empty message. The SDK sends the original bytes over negotiated binary media. The server keeps the recording in the owning session and uses the final transcript as the user message.
+Use `NexaMedia.voiceNote` with a mono 16 kHz float32 WAV, a 44-byte header, and normalized samples in the range [-1, 1]. Accepted durations run from 20 ms to 10 minutes. Send it as the only attachment with an empty message. The SDK sends the original bytes over negotiated binary media. The server keeps the recording in the owning session and uses the final transcript as the user message. The default voice request deadline allows 15 minutes for upload and transcription.
 
 ```ts
 import type { TurnStream } from 'nexa-transport/stream';
