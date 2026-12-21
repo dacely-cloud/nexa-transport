@@ -60,4 +60,53 @@ describe('streaming voice transcription', (): void => {
             await gateway.close();
         }
     });
+
+    it('opens a transcription-only call without choosing a language and keeps the final words sent before stop', async (): Promise<void> => {
+        const gateway: TestGateway = new TestGateway();
+        gateway.handler = (socket: WebSocket, request: Request): void => {
+            if (request.method === 'voice.stop') {
+                socket.send(
+                    JSON.stringify({
+                        event: 'voice.event',
+                        seq: 2,
+                        data: {
+                            callId: 'dictation',
+                            kind: 'heard',
+                            text: 'Bonjour, il fait beau.',
+                        },
+                    }),
+                );
+            }
+            socket.send(
+                JSON.stringify({
+                    id: request.id,
+                    ok: true,
+                    result:
+                        request.method === 'voice.transcribe'
+                            ? { callId: 'dictation', sampleRate: 16000, frameBytes: 640 }
+                            : { ok: true },
+                }),
+            );
+        };
+        const client: NexaClient = await NexaClient.connect({ url: await gateway.url() });
+        try {
+            const received: ReceivedTranscript[] = [];
+            client.onTranscript((event: ReceivedTranscript): void => {
+                received.push(event);
+            });
+            const call = await client.startTranscription();
+            await client.stopVoice(call.callId);
+            expect(
+                gateway.requests.find(
+                    (request: Request): boolean => request.method === Method.VoiceTranscribe,
+                )?.params,
+            ).toEqual({});
+            expect(received).toEqual([
+                { callId: 'dictation', text: 'Bonjour, il fait beau.', final: true },
+            ]);
+        } finally {
+            client.close();
+            await gateway.close();
+        }
+    });
 });

@@ -1154,6 +1154,20 @@ export class NexaClient implements ClientConnection {
         return this.call(Method.VoiceStart, params, options);
     }
 
+    /**
+     * Opens a transcription-only call. No agent turn, reply or saved history follows.
+     *
+     * @remarks
+     * The recognizer detects the spoken language. Send microphone frames with {@link sendAudio} and
+     * read them back through {@link onTranscript}. {@link stopVoice} resolves after the last settled
+     * utterance has been delivered.
+     */
+    public startTranscription(
+        options: CallOptions = {},
+    ): Promise<ResultOf<typeof Method.VoiceTranscribe>> {
+        return this.call(Method.VoiceTranscribe, {}, options);
+    }
+
     /** Releases the microphone, transcription stream, and speech session. */
     public stopVoice(
         callId: string,

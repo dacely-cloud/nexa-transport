@@ -25,6 +25,10 @@ unsubscribe();
 
 The SDK validates the new `interim` event at the gateway boundary. A disconnect does not replay microphone frames; reopen a call instead. `stopVoice` ends the call and cancels its remaining work, so wait for a final transcript before stopping if its last utterance must be retained.
 
+## Dictation
+
+`startTranscription()` opens a call that only transcribes. It returns the same `callId`, `sampleRate` and `frameBytes`, uses the same `sendAudio` and `onTranscript`, and never starts an agent turn or a spoken reply. The recognizer detects the language, so there is no language option. Send whole multiples of `frameBytes`. `stopVoice` resolves after the last final transcript has been delivered, so nothing needs to wait before stopping. Check `client.hello.features.methods` for `Method.VoiceTranscribe` when the gateway may be older.
+
 ## Saved chat voice notes
 
 Use `NexaMedia.voiceNote` with a mono 16 kHz float32 WAV, a 44-byte header, and normalized samples in the range [-1, 1]. Accepted durations run from 20 ms to 10 minutes. Send it as the only attachment with an empty message. The SDK sends the original bytes over negotiated binary media. The server keeps the recording in the owning session and uses the final transcript as the user message. The default voice request deadline allows 15 minutes for upload and transcription.
