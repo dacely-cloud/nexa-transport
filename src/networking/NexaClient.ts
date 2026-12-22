@@ -1168,6 +1168,50 @@ export class NexaClient implements ClientConnection {
         return this.call(Method.VoiceTranscribe, {}, options);
     }
 
+    /**
+     * Opens a call with the voice companion, which prompts Nexa or Maestro for the user, watches the
+     * work and acts in the client's interface.
+     *
+     * @remarks
+     * Send the microphone with {@link sendAudio}, play {@link onAudio}, and handle the `state`,
+     * `interrupted`, `action` and `prompted` kinds of {@link EventName.VoiceEvent}. Subscribe before
+     * starting. {@link stopVoice} ends the call and leaves the delegated work running. Available when
+     * `hello.features.voiceCompanion` is true.
+     */
+    public startVoiceCompanion(
+        params: ParamsOf<typeof Method.VoiceCompanionStart>,
+        options: CallOptions = {},
+    ): Promise<ResultOf<typeof Method.VoiceCompanionStart>> {
+        return this.call(Method.VoiceCompanionStart, params, options);
+    }
+
+    /** Reports the open page, chat, mode or microphone state of a companion call. */
+    public updateVoiceCompanion(
+        params: ParamsOf<typeof Method.VoiceCompanionView>,
+        options: CallOptions = {},
+    ): Promise<ResultOf<typeof Method.VoiceCompanionView>> {
+        return this.call(Method.VoiceCompanionView, params, options);
+    }
+
+    /**
+     * Stops the companion's current speech, or reports the playback position an `interrupted` event
+     * asked for when `interruptionId` is set.
+     */
+    public interruptVoiceCompanion(
+        params: ParamsOf<typeof Method.VoiceCompanionInterrupt>,
+        options: CallOptions = {},
+    ): Promise<ResultOf<typeof Method.VoiceCompanionInterrupt>> {
+        return this.call(Method.VoiceCompanionInterrupt, params, options);
+    }
+
+    /** Answers one companion `action` event with its outcome. */
+    public resolveVoiceAction(
+        params: ParamsOf<typeof Method.VoiceCompanionResult>,
+        options: CallOptions = {},
+    ): Promise<ResultOf<typeof Method.VoiceCompanionResult>> {
+        return this.call(Method.VoiceCompanionResult, params, options);
+    }
+
     /** Releases the microphone, transcription stream, and speech session. */
     public stopVoice(
         callId: string,

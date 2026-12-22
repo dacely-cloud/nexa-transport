@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import { NexaClient } from '../src/networking/NexaClient.js';
 import { type ReceivedTranscript } from '../src/networking/ClientEvents.js';
+import type { VoiceCompanionView } from 'nexa-protocol/voice/VoiceCompanionTypes.js';
+import { EventName, type VoiceEvent } from '../src/protocol/Events.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import { TestGateway, type Request } from './Support.js';
 
@@ -103,6 +105,70 @@ describe('streaming voice transcription', (): void => {
             ).toEqual({});
             expect(received).toEqual([
                 { callId: 'dictation', text: 'Bonjour, il fait beau.', final: true },
+            ]);
+        } finally {
+            client.close();
+            await gateway.close();
+        }
+    });
+
+    it('runs a companion call and delivers its interface events', async (): Promise<void> => {
+        const gateway: TestGateway = new TestGateway();
+        gateway.handler = (socket: WebSocket, request: Request): void => {
+            const started: boolean = request.method === 'voice.companion.start';
+            if (started) {
+                const action = { kind: 'navigate', page: 'usage' };
+                for (const [index, data] of [
+                    { kind: 'state', state: 'speaking' },
+                    { kind: 'action', id: 'one', action },
+                    { kind: 'interrupted', id: 'cut' },
+                ].entries()) {
+                    socket.send(
+                        JSON.stringify({
+                            event: 'voice.event',
+                            seq: index + 2,
+                            data: { callId: 'companion', ...data },
+                        }),
+                    );
+                }
+            }
+            socket.send(
+                JSON.stringify({
+                    id: request.id,
+                    ok: true,
+                    result: started
+                        ? { callId: 'companion', sampleRate: 24000, frameBytes: 960 }
+                        : { ok: true },
+                }),
+            );
+        };
+        const client: NexaClient = await NexaClient.connect({ url: await gateway.url() });
+        try {
+            const kinds: string[] = [];
+            client.on(EventName.VoiceEvent, (event: VoiceEvent): void => {
+                kinds.push(event.kind);
+            });
+            const view: VoiceCompanionView = {
+                surface: 'web',
+                form: 'phone',
+                page: 'chat',
+                pages: [{ id: 'usage', title: 'Usage' }],
+                actions: ['navigate'],
+            };
+            const { callId } = await client.startVoiceCompanion({ mode: 'call', view });
+            await client.updateVoiceCompanion({ callId, view, mode: 'watch' });
+            await client.interruptVoiceCompanion({ callId, interruptionId: 'cut', playedMs: 640 });
+            await client.resolveVoiceAction({ callId, actionId: 'one', ok: true });
+            expect(kinds).toEqual(['state', 'action', 'interrupted']);
+            expect(
+                gateway.requests
+                    .map((request: Request): string => request.method)
+                    .filter((method: string): boolean => method.startsWith('voice.')),
+            ).toEqual([
+                Method.VoiceCompanionStart,
+                Method.VoiceCompanionView,
+                Method.VoiceCompanionInterrupt,
+                Method.VoiceCompanionResult,
             ]);
         } finally {
             client.close();
