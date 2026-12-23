@@ -100,7 +100,7 @@ describe('streaming voice transcription', (): void => {
             await client.stopVoice(call.callId);
             expect(
                 gateway.requests.find(
-                    (request: Request): boolean => request.method === Method.VoiceTranscribe,
+                    (request: Request): boolean => request.method === 'voice.transcribe',
                 )?.params,
             ).toEqual({});
             expect(received).toEqual([
