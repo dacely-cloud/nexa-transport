@@ -125,6 +125,7 @@ For exact payload fields see [protocol types](https://github.com/dacely-cloud/ne
 | `VoiceAudio`    | `callId: string`, `pcm: string` (base64 PCM16), `sampleRate: number` |
 | `VoiceIdentity` | `callId: string`                                                     |
 | `VoiceEvent`    | `VoiceCallEvent` intersected with `VoiceIdentity`                    |
+| `MeetEvent`     | `MeetEventData` from `nexa-protocol/meet/MeetEvents.js`              |
 | `Shutdown`      | `reason: string`                                                     |
 
 ## Errors

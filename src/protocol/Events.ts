@@ -9,6 +9,7 @@ import type {
     ToolSitesData,
 } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import type { ChangedData, ConnectChallengeData } from 'nexa-protocol/gateway/ProtocolTypes.js';
+import type { MeetEventData } from 'nexa-protocol/meet/MeetEvents.js';
 import type { VoiceCallEvent } from 'nexa-protocol/voice/VoiceCallTypes.js';
 import type { AttachedEnvironmentRequestData } from 'nexa-protocol/environments/AttachedEnvironmentTypes.js';
 import * as validators from 'nexa-protocol/schema/Validators.js';
@@ -28,6 +29,8 @@ export const EventName = {
     AgentsChanged: 'agents.changed',
     VoiceAudio: 'voice.audio',
     VoiceEvent: 'voice.event',
+    /** A change in a meeting this connection is in, or waits for. */
+    MeetEvent: 'meet.event',
     Shutdown: 'gateway.shutdown',
     /** One operation for an environment this connection attached; answer with `environments.respond`. */
     EnvironmentRequest: 'environment.request',
@@ -66,6 +69,7 @@ export interface EventMap {
     readonly 'agents.changed': ChangedData;
     readonly 'voice.audio': VoiceAudio;
     readonly 'voice.event': VoiceEvent;
+    readonly 'meet.event': MeetEventData;
     readonly 'gateway.shutdown': Shutdown;
     readonly 'environment.request': AttachedEnvironmentRequestData;
 }
@@ -90,6 +94,7 @@ const eventValidators: Readonly<Record<keyof EventMap, Validator>> = {
         value['sampleRate'] > 0,
     'voice.event': (value: unknown): boolean =>
         isRecord(value) && typeof value['callId'] === 'string' && validators.voice(value),
+    'meet.event': validators.meet,
     'gateway.shutdown': (value: unknown): boolean =>
         isRecord(value) && typeof value['reason'] === 'string',
     'environment.request': validators.environmentRequest,
