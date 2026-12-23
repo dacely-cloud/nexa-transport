@@ -99,6 +99,20 @@ const eventValidators: Readonly<Record<keyof EventMap, Validator>> = {
         isRecord(value) && typeof value['reason'] === 'string',
     'environment.request': validators.environmentRequest,
 };
+/**
+ * Events that announce saved state, so a client that cannot read one refreshes instead. A turn event
+ * is not among them: its saved copy follows the same contract, and a run can send very many.
+ */
+export const savedStateEvents: ReadonlySet<string> = new Set<keyof EventMap>([
+    'turn.end',
+    'session.message',
+    'session.history',
+    'session.planning',
+    'approval.requested',
+    'approval.resolved',
+    'jobs.changed',
+    'agents.changed',
+]);
 /** Narrows an external payload using the validator for its catalogued event. */
 export function isEventData<E extends keyof EventMap>(name: E, data: unknown): data is EventMap[E] {
     return Object.hasOwn(eventValidators, name) && eventValidators[name](data);

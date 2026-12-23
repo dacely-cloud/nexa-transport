@@ -82,6 +82,14 @@ receipt as JSON text in `content`. Use it with the matching call's document ID.
 unfinished iterator also cancel. `steer(message)` submits a text correction to
 this exact active run; see [steering](steering.md). `detach()` releases this local
 view and rejects its iterator/result without cancelling accepted server work.
+
+Only these explicit stops and `turnTimeoutMs` cancel a run. A reader that leaves more than
+`maxBufferedEvents` events or `maxBufferedBytes` bytes unread gets a `TransportError` with code
+`limit` from its iterator; the run goes on, `result` still settles with its end, and the missed
+events are in the saved history (`resumeSession`, `readHistory`). Events of a kind this version
+cannot read are skipped. An end it cannot read rejects `result` with code `protocol`: the reply is
+complete on the server, and an updated client shows it.
+
 Disconnected accepted work can continue while Nexa is running. This does not
 promise that active chat turns survive a server shutdown.
 

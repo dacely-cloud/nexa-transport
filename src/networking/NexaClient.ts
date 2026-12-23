@@ -46,6 +46,7 @@ export type { ReceivedAttachment } from 'nexa-protocol/media/BinaryMedia.js';
 import {
     EventName,
     isEventData,
+    savedStateEvents,
     type VoiceAudio,
     type VoiceEvent,
     type EventMap,
@@ -502,6 +503,8 @@ export class NexaClient implements ClientConnection {
     readonly #closeListeners: Set<(error: Error) => void> = new Set();
     readonly #gaps: Set<(gap: SequenceGap) => void> = new Set();
     #sequence: bigint = 0n;
+    /** Last event reported as lost because no listener could read it; several can share one event. */
+    #unreadable: bigint = 0n;
     #nextId: bigint = 0n;
     #hello: HelloOk | null = null;
     #closed: boolean = false;
@@ -1105,25 +1108,36 @@ export class NexaClient implements ClientConnection {
                 SessionArchiveRequests.call(this, Method.SessionsFiles, params, callOptions),
         ).read(id, options);
     }
-    /** Subscribes to a catalogued event with a fully validated payload. */
+    /**
+     * Subscribes to a catalogued event with a fully validated payload.
+     *
+     * @remarks
+     * A payload this client's version cannot read, such as a new kind of turn event from a newer
+     * server, is skipped and the connection stays open. When the saved state can replace it, it is
+     * announced through {@link onSequenceGap}. The first skip of each subscription is reported to
+     * {@link ClientOptions.onListenerError}.
+     */
     public on<E extends keyof EventMap>(
         name: E,
         listener: (data: EventMap[E]) => void,
     ): () => void {
+        let reported: boolean = false;
         return this.onEvent((frame: GatewayEvent): void => {
             if (frame.event !== name) {
                 return;
             }
-            if (!isEventData(name, frame.data)) {
-                this.#fail(
-                    new TransportError(
-                        TransportErrorCode.Protocol,
-                        'Invalid gateway event payload',
-                    ),
-                );
+            if (isEventData(name, frame.data)) {
+                listener(frame.data);
                 return;
             }
-            listener(frame.data);
+            this.#missUnreadable(frame);
+            if (!reported) {
+                reported = true;
+                throw new TransportError(
+                    TransportErrorCode.Protocol,
+                    `Skipped a ${name} event this client version cannot read`,
+                );
+            }
         });
     }
     /** Receives live PCM16 bytes with the call's sample rate. */
@@ -1703,11 +1717,7 @@ export class NexaClient implements ClientConnection {
             throw materializeError(new Error('Non-monotonic event sequence'));
         }
         if (seq !== this.#sequence + 1n) {
-            for (const listener of this.#gaps) {
-                this.#notify((): void => {
-                    listener({ expected: this.#sequence + 1n, received: seq });
-                });
-            }
+            this.#announceGap({ expected: this.#sequence + 1n, received: seq });
         }
         this.#sequence = seq;
         if (frame['event'] === 'connect.challenge') {
@@ -1724,6 +1734,22 @@ export class NexaClient implements ClientConnection {
                 listener(event);
             });
         }
+    }
+    #announceGap(gap: SequenceGap): void {
+        for (const listener of this.#gaps) {
+            this.#notify((): void => {
+                listener(gap);
+            });
+        }
+    }
+
+    /** An event nobody could read counts as lost once, if reading the saved state makes up for it. */
+    #missUnreadable(frame: GatewayEvent): void {
+        if (frame.seq <= this.#unreadable || !savedStateEvents.has(frame.event)) {
+            return;
+        }
+        this.#unreadable = frame.seq;
+        this.#announceGap({ expected: frame.seq, received: frame.seq + 1n });
     }
     #deliverAttachment(attachment: ReceivedAttachment, credit: BinaryInputReservation): void {
         InboundConsumerCredit.track(attachment.data.buffer, credit);
@@ -1894,6 +1920,7 @@ export class NexaClient implements ClientConnection {
             this.#hello = null;
             this.#challenge = null;
             this.#sequence = 0n;
+            this.#unreadable = 0n;
             this.#socket = this.#openSocket();
             opened = true;
             await this.#handshake();

@@ -790,7 +790,7 @@ describe('Nexa websocket lifetimes', (): void => {
         await next.accepted;
         next.detach();
     });
-    it('bounds buffered events and cancels a producer that outruns its consumer', async (): Promise<void> => {
+    it('bounds buffered events and ends the reading of a consumer that fell behind', async (): Promise<void> => {
         const connected: NexaClient = await connect();
         if (gateway === undefined) {
             throw new Error('No peer');
@@ -821,7 +821,12 @@ describe('Nexa websocket lifetimes', (): void => {
             }
         };
         const turn: TurnStream = connected.stream({ message: 'hello' }, { maxBufferedEvents: 1 });
-        await expect(turn.result).rejects.toMatchObject({ code: TransportErrorCode.Limit });
+        await turn.accepted;
+        await connected.call(Method.TasksList, {}).catch((): void => undefined);
+        await expect(turn[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+            code: TransportErrorCode.Limit,
+        });
+        turn.detach();
     });
     it('rejects an invalid credential without exposing it in the error', async (): Promise<void> => {
         await expect(

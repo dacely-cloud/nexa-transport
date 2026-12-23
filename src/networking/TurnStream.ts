@@ -49,6 +49,10 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
     #signal: AbortSignal | undefined;
     readonly #abort: () => void;
     #ended: boolean = false;
+    /** The reader fell behind: later events are left to the saved history, the reply goes on. */
+    #lagged: boolean = false;
+    /** Only the first event this client cannot read is reported; the others are skipped quietly. */
+    #reportedUnreadable: boolean = false;
     #releaseSlot: (() => void) | undefined;
     readonly #measure: JsonSerializedBytes;
     /** Client-chosen id, registered before any RPC can emit events. */
@@ -188,14 +192,32 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         this.#events.discard();
         this.#end(new TransportError(TransportErrorCode.Aborted, 'Turn view detached'));
     }
-    /** Consuming partially and breaking cancels the remaining server run. */
+    /**
+     * Consuming partially and breaking cancels the remaining server run.
+     *
+     * @throws TransportError with code `limit` when unread events exceeded this stream's bounds. The
+     * server run goes on, {@link result} still settles with its end, and the missed events are in the
+     * conversation's saved history.
+     */
     public async *[Symbol.asyncIterator](): AsyncGenerator<WireTurnEvent, void> {
+        let stopped: boolean = true;
         try {
-            for await (const event of this.#events) {
-                yield event;
+            for (;;) {
+                let next: IteratorResult<WireTurnEvent, undefined>;
+                try {
+                    next = await this.#events.next();
+                } catch (error: unknown) {
+                    stopped = false;
+                    throw error;
+                }
+                if (next.done === true) {
+                    return;
+                }
+                yield next.value;
             }
         } finally {
-            if (!this.#ended) {
+            await this.#events.return();
+            if (stopped && !this.#ended) {
                 await this.cancel();
             }
         }
@@ -398,51 +420,66 @@ export class TurnStream implements AsyncIterable<WireTurnEvent> {
         }
     }
     #receive(frame: GatewayEvent): void {
+        if (frame.event !== 'turn.event' && frame.event !== 'turn.end') {
+            return;
+        }
+        const data: JsonValue = frame.data;
+        if (!TurnStream.#record(data) || data['streamId'] !== this.streamId) {
+            return;
+        }
+        if (frame.event === 'turn.event') {
+            this.#receiveEvent(data);
+            return;
+        }
+        if (validators.turnEnd(data)) {
+            this.#finishLive(data);
+            return;
+        }
+        const historyId: JsonValue | undefined = data['historyId'];
+        if (typeof this.#liveReceiptId === 'string' && historyId !== this.#liveReceiptId) {
+            return;
+        }
+        this.#end(
+            new TransportError(
+                TransportErrorCode.Protocol,
+                'The reply has ended, but this version of the app cannot read its result. Reload or update the app to see it.',
+            ),
+        );
+    }
+
+    /**
+     * Queues one event. What this client cannot keep or read never stops the server run: a reader
+     * that fell behind loses its live view, and an event kind from a newer server is skipped.
+     */
+    #receiveEvent(data: JsonObject): void {
+        if (this.#lagged) {
+            return;
+        }
+        const event: JsonValue | undefined = data['event'];
+        let bytes: number = 0;
         try {
-            if (frame.event !== 'turn.event' && frame.event !== 'turn.end') {
-                return;
+            if (event !== undefined) {
+                bytes = this.#measure.measure(event);
             }
-            const data: JsonValue = frame.data;
-            if (!TurnStream.#record(data) || data['streamId'] !== this.streamId) {
+            if (validators.turnEvent(data)) {
+                this.#events.push(data.event, bytes);
                 return;
-            }
-            if (frame.event === 'turn.event') {
-                const event: JsonValue | undefined = data['event'];
-                if (event === undefined) {
-                    throw new TransportError(TransportErrorCode.Protocol, 'Missing turn event');
-                }
-                let bytes: number;
-                try {
-                    bytes = this.#measure.measure(event);
-                } catch (error: unknown) {
-                    if (error instanceof RangeError) {
-                        throw new TransportError(
-                            TransportErrorCode.Limit,
-                            'Stream consumer fell behind',
-                        );
-                    }
-                    throw error;
-                }
-                if (!validators.turnEvent(frame.data)) {
-                    throw new TransportError(TransportErrorCode.Protocol, 'Invalid turn event');
-                }
-                if (frame.data.streamId === this.streamId) {
-                    this.#events.push(frame.data.event, bytes);
-                }
-            } else if (frame.event === 'turn.end') {
-                if (!validators.turnEnd(frame.data)) {
-                    throw new TransportError(
-                        TransportErrorCode.Protocol,
-                        'Invalid turn completion',
-                    );
-                }
-                if (frame.data.streamId !== this.streamId) {
-                    return;
-                }
-                this.#finishLive(frame.data);
             }
         } catch (error: unknown) {
-            void this.#cancel(asError(error));
+            this.#lagged = true;
+            this.#events.end(
+                error instanceof RangeError
+                    ? new TransportError(TransportErrorCode.Limit, 'Stream consumer fell behind')
+                    : asError(error),
+            );
+            return;
+        }
+        if (!this.#reportedUnreadable) {
+            this.#reportedUnreadable = true;
+            throw new TransportError(
+                TransportErrorCode.Protocol,
+                'Skipped a turn event this client version cannot read',
+            );
         }
     }
 
