@@ -71,6 +71,7 @@ import * as validators from 'nexa-protocol/schema/Validators.js';
 import { PendingRequests } from './PendingRequests.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 import { SessionFilePager } from './SessionFilePager.js';
+import { EventRevision } from 'nexa-protocol/gateway/EventRevision.js';
 import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js';
 import type { SessionFileListParams } from 'nexa-protocol/gateway/interface/SessionFileListParams.js';
 import type { SessionFilePage } from 'nexa-protocol/gateway/interface/SessionFilePage.js';
@@ -730,6 +731,7 @@ export class NexaClient implements ClientConnection {
                               }),
                         acceptsAttachments:
                             this.#options.client?.acceptsAttachments ?? this.#attachments.size > 0,
+                        eventRevision: EventRevision.Current,
                     },
                 },
                 {},

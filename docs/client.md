@@ -25,6 +25,8 @@ Import `NexaClient` from `nexa-transport`, `EventName` from `nexa-transport/even
 
 `client.uploadData(blob, filename, options)` returns `ConversationDataFile`. Its required `context` comes from authenticated `data.upload.create`/`target` discovery or a confirmed, explicitly reviewed `data.upload.select` result; the required `requestId` remains unchanged across acknowledgment recovery. Optional `signal`, `onProgress(uploadedBytes: bigint, totalBytes: bigint)` and `onStarted(upload)` control observation. One negotiated source slice of at most 4 MiB is in flight, bounded further by gateway memory/frame limits. Start returns exact offset and state; completed/publishing originals are observed without sending replacement bytes. `DataUploadFailure` retains exact original metadata and a known upload ID, without claiming native cleanup. Send returned IDs in `uploadedSources` alongside `conversationId`; the server resolves them against actual prepared placement before file interpretation. Target, account, private owner, provider or assignment changes fail closed. Upload itself makes no model call. See [large data uploads](../README.md#large-data-uploads) for the current example and resource limits.
 
+Each hello also names the event revision this package reads (`EventRevision.Current` of the installed `nexa-protocol`). The gateway leaves event kinds of a later revision out of the live events; they stay in the saved history, and an updated client shows them.
+
 There is no `client.ask()` convenience method. Use `client.call(Method.AgentAsk, ...)`.
 
 ### ClientOptions
