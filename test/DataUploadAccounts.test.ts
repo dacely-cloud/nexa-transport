@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 import type { ServerResponse } from 'node:http';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import { DATA_UPLOAD } from 'nexa-protocol/analytics/DataUploadLimits.js';
 import type { DataUploadFailure } from '../src/networking/DataUploadFailure.js';
@@ -65,6 +65,77 @@ it('continues a file of the same account after a reconnect', async (): Promise<v
     restored.resolve(undefined);
     expect((await sending).state).toBe('complete');
     expect(peer.parts.map(passNumber)).toEqual(['pass-1-', 'pass-2-']);
+});
+
+it('waits for a gateway that is away for longer than its tries last, then sends every file', async (): Promise<void> => {
+    let back: PromiseWithResolvers<undefined> | null = null;
+    peer = await UploadPeer.signingInAs(
+        ['alice', 'alice'],
+        (): Promise<undefined> => back?.promise ?? Promise.resolve(undefined),
+    );
+    const cut: PromiseWithResolvers<undefined> = Promise.withResolvers<undefined>();
+    const open: ServerResponse[] = [];
+    peer.answer = (_part: SentPart, response: ServerResponse): void => {
+        open.push(response);
+        if (back !== null || open.length === 16) {
+            back ??= Promise.withResolvers<undefined>();
+            peer.gateway.disconnect();
+            open.splice(0).forEach((one: ServerResponse): unknown => one.destroy());
+            cut.resolve(undefined);
+        }
+    };
+    const waiting: Set<number> = new Set();
+    const sending: Promise<ConversationDataFile[]> = Promise.all(
+        Array.from({ length: 40 }, (_: unknown, index: number): Promise<ConversationDataFile> =>
+            peer.client.uploadData(new Blob([String(index)]), 'source.bin', {
+                target: { create: 'chat' },
+                requestId: 'file-' + String(index),
+                onWaiting: (waits: boolean): void => {
+                    if (waits) {
+                        waiting.add(index);
+                    } else {
+                        waiting.delete(index);
+                    }
+                },
+            }),
+        ),
+    );
+    await cut.promise;
+    await expect.poll((): number => waiting.size, { timeout: 5000 }).toBe(40);
+    const sent: number = peer.parts.length;
+    await new Promise<void>((resolve: () => void): void => {
+        setTimeout(resolve, 6000);
+    });
+    expect(peer.parts).toHaveLength(sent);
+    peer.answer = (part: SentPart, response: ServerResponse): void => {
+        if (passNumber(part) === 'pass-1-') {
+            refuse(response, 401, { code: 'auth', message: 'unknown', retryable: false });
+        } else {
+            accept(response, { state: 'ready', file: storedFile(part.head) });
+        }
+    };
+    (back as PromiseWithResolvers<undefined> | null)?.resolve(undefined);
+    expect(await sending).toHaveLength(40);
+}, 30_000);
+
+it('waits when a file starts while the connection closes and has not reported its end', async (): Promise<void> => {
+    peer = await UploadPeer.signingInAs(['alice', 'alice']);
+    peer.answer = (part: SentPart, response: ServerResponse): void =>
+        accept(response, { state: 'ready', file: storedFile(part.head) });
+    const closing: MockInstance = vi
+        .spyOn(WebSocket.prototype, 'readyState', 'get')
+        .mockReturnValue(WebSocket.CLOSING);
+    const sending: Promise<ConversationDataFile> = peer.client.uploadData(
+        new Blob(['bytes']),
+        'source.bin',
+        { target: { create: 'chat' }, requestId: 'late' },
+    );
+    expect(peer.client.reconnecting).toBe(true);
+    await Promise.resolve();
+    closing.mockRestore();
+    await peer.signInAgain();
+    expect((await sending).filename).toBe('source.bin');
+    expect(peer.parts.map(passNumber)).toEqual(['pass-1-']);
 });
 
 it('never lets a file that is under way end in the chat of the account that signed in meanwhile', async (): Promise<void> => {

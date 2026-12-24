@@ -55,6 +55,7 @@ interface PartLost {
  * A request is sent again when it failed in transit, when the gateway marks its refusal retryable,
  * and when a proxy in front of the gateway answered with a timeout, overload or server status and
  * no gateway error (an edge such as Cloudflare answers 520-530 when the origin connection broke).
+ * While the client's own connection is being restored, no try is counted and the file waits.
  * Requests are positional, so a repeat rewrites the same bytes, and a repeat of the one that
  * completed the file is answered with the file. A refused pass is replaced once per request, and only
  * by one of the same account: a file that started under one account fails when another has signed in
@@ -175,17 +176,16 @@ export class DataUploadParts {
             );
             if ('lost' in reply) {
                 const { lost }: PartLost = reply;
-                this.#signal.throwIfAborted();
-                if (attempt >= DataUploadParts.#attempts) {
-                    throw new TransportError(
+                attempt = await this.#again(
+                    attempt,
+                    DataUploadParts.#backoff(attempt),
+                    new TransportError(
                         TransportErrorCode.Connection,
                         `The file could not reach the gateway: ${
                             lost instanceof Error ? lost.message : String(lost)
                         }`,
-                    );
-                }
-                await this.#delay(DataUploadParts.#backoff(attempt));
-                attempt += 1;
+                    ),
+                );
                 continue;
             }
             const { pass, response, body }: PartReply = reply;
@@ -205,22 +205,53 @@ export class DataUploadParts {
                 await this.#delay(DataUploadParts.#retryAfter(response, waited));
                 continue;
             }
-            if (
-                attempt < DataUploadParts.#attempts &&
-                (remote === undefined
-                    ? DataUploadParts.#transient(response.status)
-                    : remote.retryable)
-            ) {
-                await this.#delay(DataUploadParts.#retryAfter(response, attempt));
-                attempt += 1;
-                continue;
-            }
-            throw new TransportError(
+            const failure: TransportError = new TransportError(
                 TransportErrorCode.Remote,
                 remote?.message ?? `The upload failed with HTTP ${String(response.status)}`,
                 remote,
             );
+            if (
+                remote === undefined
+                    ? !DataUploadParts.#transient(response.status)
+                    : !remote.retryable
+            ) {
+                throw failure;
+            }
+            attempt = await this.#again(
+                attempt,
+                DataUploadParts.#retryAfter(response, attempt),
+                failure,
+            );
         }
+    }
+
+    /**
+     * The number of the next try, once it may start.
+     *
+     * @remarks
+     * A gateway that restarts is away for longer than the tries of one request last. The client
+     * notices that by its own connection, so the file waits for that one and starts over.
+     *
+     * @throws `failure` after the last try, unless the connection is being restored.
+     */
+    async #again(attempt: number, delayMs: number, failure: TransportError): Promise<number> {
+        this.#signal.throwIfAborted();
+        const { passes }: DataUploadPartsRequest = this.#request;
+        if (attempt >= DataUploadParts.#attempts && !passes.restoring) {
+            throw failure;
+        }
+        await this.#delay(delayMs);
+        return (await this.#restored()) ? 1 : attempt + 1;
+    }
+
+    /** Waits for the client's own connection; false when nothing had to be waited for. */
+    async #restored(): Promise<boolean> {
+        const { passes }: DataUploadPartsRequest = this.#request;
+        if (!passes.restoring) {
+            return false;
+        }
+        this.#waits();
+        return await passes.restored(this.#signal);
     }
 
     /** Nothing of the file moves until a place is free. */
@@ -272,7 +303,7 @@ export class DataUploadParts {
         refused: string | undefined,
     ): Promise<DataUploadGrant> {
         try {
-            const grant: DataUploadGrant = await this.#request.passes.get(refused);
+            const grant: DataUploadGrant = await this.#ask(refused);
             if (held !== null && held.principalId !== grant.principalId) {
                 throw new TransportError(
                     TransportErrorCode.Aborted,
@@ -283,6 +314,20 @@ export class DataUploadParts {
             return grant;
         } finally {
             this.#renewing = null;
+        }
+    }
+
+    /** A pass of the connected account, also when the connection was lost before or while asking. */
+    async #ask(refused: string | undefined): Promise<DataUploadGrant> {
+        for (;;) {
+            await this.#restored();
+            try {
+                return await this.#request.passes.get(refused);
+            } catch (error: unknown) {
+                if (!this.#request.passes.restoring) {
+                    throw error;
+                }
+            }
         }
     }
 

@@ -89,7 +89,11 @@ export class UploadPeer {
     }
 
     /** Starts a gateway whose client signs in again, as `accounts` in turn, when its connection ends. */
-    public static async signingInAs(accounts: readonly string[]): Promise<UploadPeer> {
+    public static async signingInAs(
+        accounts: readonly string[],
+        /** What a sign-in waits for, as while the gateway restarts. */
+        away: () => Promise<undefined> = (): Promise<undefined> => Promise.resolve(undefined),
+    ): Promise<UploadPeer> {
         const gateway: TestGateway = new TestGateway();
         let next: number = 0;
         const url: string = await gateway.url();
@@ -97,11 +101,12 @@ export class UploadPeer {
             gateway,
             await NexaClient.connect({
                 url,
-                tokenProvider: (): Promise<string> => {
+                tokenProvider: async (): Promise<string> => {
+                    await away();
                     const principalId: string = accounts[next] ?? 'nobody';
                     next += 1;
                     gateway.greeting = { ...hello, auth: { ...hello.auth, principalId } };
-                    return Promise.resolve('ticket-' + principalId);
+                    return 'ticket-' + principalId;
                 },
             }),
         );
