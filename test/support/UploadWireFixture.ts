@@ -13,7 +13,7 @@ import { DataUploadFrame } from 'nexa-protocol/analytics/DataUploadFrame.js';
 import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import { DataUploadFailure } from '../../src/networking/DataUploadFailure.js';
 import { NexaClient } from '../../src/networking/NexaClient.js';
-import { TestGateway, type HttpRequest, type Request } from '../Support.js';
+import { hello, TestGateway, type HttpRequest, type Request } from '../Support.js';
 
 /** An existing conversation; no real account, host or workspace is contacted. */
 export const intoChat: DataUploadDestination = {
@@ -79,6 +79,34 @@ export class UploadPeer {
             this.parts.push(part);
             this.answer(part, response);
         };
+    }
+
+    /** Starts a gateway whose client signs in again, as `accounts` in turn, when its connection ends. */
+    public static async signingInAs(accounts: readonly string[]): Promise<UploadPeer> {
+        const gateway: TestGateway = new TestGateway();
+        let next: number = 0;
+        const url: string = await gateway.url();
+        return new UploadPeer(
+            gateway,
+            await NexaClient.connect({
+                url,
+                tokenProvider: (): Promise<string> => {
+                    const principalId: string = accounts[next] ?? 'nobody';
+                    next += 1;
+                    gateway.greeting = { ...hello, auth: { ...hello.auth, principalId } };
+                    return Promise.resolve('ticket-' + principalId);
+                },
+            }),
+        );
+    }
+
+    /** Ends the client's connection and waits until it is signed in again. */
+    public async signInAgain(): Promise<void> {
+        const restored: PromiseWithResolvers<undefined> = Promise.withResolvers<undefined>();
+        const stop: () => void = this.client.onReconnect((): void => restored.resolve(undefined));
+        this.gateway.disconnect();
+        await restored.promise;
+        stop();
     }
 
     /** Starts a gateway with one connected client. */

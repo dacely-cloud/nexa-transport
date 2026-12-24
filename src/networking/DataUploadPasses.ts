@@ -3,20 +3,39 @@
 
 import type { DataUploadPass } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
+import type { HelloOk } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import type { ClientConnection } from './ClientConnection.js';
 
+/** A pass with the account whose connection it was issued on. */
+export interface DataUploadGrant {
+    readonly pass: string;
+    readonly principalId: string;
+    /** Until when requests may start with it. */
+    readonly usableUntilMs: number;
+}
+
+/** What one connection's handshake answered for, and the pass asked for on it. */
+interface ConnectionGrant {
+    readonly hello: HelloOk;
+    readonly grant: Promise<DataUploadGrant>;
+    /** The grant once it arrived. */
+    arrived: DataUploadGrant | null;
+}
+
 /**
- * The upload pass of one connection, shared by all its uploads.
+ * The upload pass of the current connection, shared by the uploads that start on it.
  *
  * @remarks
- * It is asked for once and again shortly before it expires, and it stays in memory only.
+ * It is asked for once per connection and again shortly before it expires, and it stays in memory
+ * only. A pass acts for the account that was signed in when it was issued, so none outlives its
+ * connection here: after a reconnect, which may have signed in another account, uploads that start
+ * get a pass of the new connection.
  */
 export class DataUploadPasses {
     /** The time before its expiry from which a pass is not used for a new request. */
     static readonly #marginMs: number = 60_000;
     readonly #connection: ClientConnection;
-    #pass: DataUploadPass | null = null;
-    #asking: Promise<DataUploadPass> | null = null;
+    #current: ConnectionGrant | null = null;
 
     /** Asks over `connection`. */
     public constructor(connection: ClientConnection) {
@@ -24,29 +43,44 @@ export class DataUploadPasses {
     }
 
     /**
-     * A pass for the next request.
+     * A pass of the account that is connected now.
      *
      * @param refused - The pass a gateway just refused, which is not returned again.
      */
-    public async get(refused?: string): Promise<string> {
-        const held: DataUploadPass | null = this.#pass;
+    public async get(refused?: string): Promise<DataUploadGrant> {
+        const current: ConnectionGrant | null = this.#current;
         if (
-            held !== null &&
-            held.pass !== refused &&
-            Number(held.expiresAtMs) - DataUploadPasses.#marginMs > Date.now()
+            current !== null &&
+            this.#connection.connected &&
+            current.hello === this.#connection.hello &&
+            (current.arrived === null ||
+                (current.arrived.pass !== refused && current.arrived.usableUntilMs > Date.now()))
         ) {
-            return held.pass;
+            return await current.grant;
         }
-        this.#asking ??= this.#ask();
-        return (await this.#asking).pass;
+        const { hello }: ClientConnection = this.#connection;
+        const asked: ConnectionGrant = { hello, grant: this.#ask(hello), arrived: null };
+        this.#current = asked;
+        try {
+            asked.arrived = await asked.grant;
+            return asked.arrived;
+        } catch (error: unknown) {
+            if (this.#current === asked) {
+                this.#current = null;
+            }
+            throw error;
+        }
     }
 
-    async #ask(): Promise<DataUploadPass> {
-        try {
-            this.#pass = await this.#connection.call(Method.DataUploadPass, {});
-            return this.#pass;
-        } finally {
-            this.#asking = null;
-        }
+    async #ask(hello: HelloOk): Promise<DataUploadGrant> {
+        const { pass, expiresAtMs }: DataUploadPass = await this.#connection.call(
+            Method.DataUploadPass,
+            {},
+        );
+        return {
+            pass,
+            principalId: hello.auth.principalId,
+            usableUntilMs: Number(expiresAtMs) - DataUploadPasses.#marginMs,
+        };
     }
 }

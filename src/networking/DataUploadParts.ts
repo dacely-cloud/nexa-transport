@@ -12,7 +12,7 @@ import { ErrorCode } from 'nexa-protocol/core/ErrorTypes.js';
 import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import { dataUploadAnswer, error as wireError } from 'nexa-protocol/schema/Validators.js';
 import { DataUploadTargetRequired, type DataUploadOriginal } from './DataUploadFailure.js';
-import type { DataUploadPasses } from './DataUploadPasses.js';
+import type { DataUploadGrant, DataUploadPasses } from './DataUploadPasses.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 
 /** One file to send. */
@@ -46,7 +46,9 @@ interface PartReply {
  * and when a proxy in front of the gateway answered with a timeout, overload or server status and
  * no gateway error (an edge such as Cloudflare answers 520-530 when the origin connection broke).
  * Requests are positional, so a repeat rewrites the same bytes, and a repeat of the one that
- * completed the file is answered with the file. A refused pass is replaced once per request. While
+ * completed the file is answered with the file. A refused pass is replaced once per request, and only
+ * by one of the same account: a file that started under one account fails when another has signed in
+ * by the time it needs a new pass, and never reaches that account's conversations. While
  * the account's other uploads take all its places, a request waits for one.
  * Parts the gateway already holds from an earlier try are skipped once an answer says so. When every
  * part was acknowledged and none brought the file, the gateway lost some of the bytes, and the file
@@ -64,6 +66,9 @@ export class DataUploadParts {
     #stored: number = 0;
     #acknowledged: number = 0;
     #file: ConversationDataFile | null = null;
+    /** The pass every request of this file uses, from the account it started under. */
+    #grant: DataUploadGrant | null = null;
+    #renewing: Promise<DataUploadGrant> | null = null;
 
     private constructor(request: DataUploadPartsRequest) {
         this.#request = request;
@@ -149,7 +154,7 @@ export class DataUploadParts {
         let attempt: number = 1;
         let waited: number = 0;
         for (;;) {
-            const pass: string = await this.#request.passes.get(refused);
+            const pass: string = await this.#pass(refused);
             this.#signal.throwIfAborted();
             let reply: PartReply;
             try {
@@ -199,6 +204,35 @@ export class DataUploadParts {
                 remote?.message ?? `The upload failed with HTTP ${String(response.status)}`,
                 remote,
             );
+        }
+    }
+
+    /** The file's pass, replaced when it was refused or is about to expire. */
+    async #pass(refused: string | undefined): Promise<string> {
+        const held: DataUploadGrant | null = this.#grant;
+        if (held !== null && held.pass !== refused && held.usableUntilMs > Date.now()) {
+            return held.pass;
+        }
+        this.#renewing ??= this.#renew(held, refused);
+        return (await this.#renewing).pass;
+    }
+
+    async #renew(
+        held: DataUploadGrant | null,
+        refused: string | undefined,
+    ): Promise<DataUploadGrant> {
+        try {
+            const grant: DataUploadGrant = await this.#request.passes.get(refused);
+            if (held !== null && held.principalId !== grant.principalId) {
+                throw new TransportError(
+                    TransportErrorCode.Aborted,
+                    'Another account has signed in since this file started. Attach the file again.',
+                );
+            }
+            this.#grant = grant;
+            return grant;
+        } finally {
+            this.#renewing = null;
         }
     }
 

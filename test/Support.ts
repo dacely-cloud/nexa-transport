@@ -71,8 +71,8 @@ export class TestGateway {
     ): void => {
         response.writeHead(404).end();
     };
-    /** Opens an ephemeral loopback port. */
-    public constructor(greeting: HelloOk = hello) {
+    /** Opens an ephemeral loopback port; each handshake is answered with the greeting set then. */
+    public constructor(public greeting: HelloOk = hello) {
         this.#http = createServer((incoming: IncomingMessage, response: ServerResponse): void => {
             const chunks: Buffer[] = [];
             incoming.on('data', (chunk: Buffer): void => {
@@ -122,7 +122,9 @@ export class TestGateway {
                         socket.close();
                         return;
                     }
-                    socket.send(JSON.stringify({ id: request.id, ok: true, result: greeting }));
+                    socket.send(
+                        JSON.stringify({ id: request.id, ok: true, result: this.greeting }),
+                    );
                 } else {
                     this.handler(socket, request);
                 }
@@ -142,11 +144,15 @@ export class TestGateway {
         }
         return `ws://127.0.0.1:${address.port}`;
     }
-    /** Releases every socket and the listener. */
-    public async close(): Promise<void> {
+    /** Drops every connection as a network fault does; the listener stays. */
+    public disconnect(): void {
         for (const client of this.#server.clients) {
             client.terminate();
         }
+    }
+    /** Releases every socket and the listener. */
+    public async close(): Promise<void> {
+        this.disconnect();
         await new Promise<void>((resolve, reject): void => {
             this.#server.close((error?: Error): void => {
                 if (error !== undefined) {
