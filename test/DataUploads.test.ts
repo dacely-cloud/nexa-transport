@@ -206,15 +206,19 @@ it.each([
 });
 
 it('sends 200 files a few at a time and says which of them wait', async (): Promise<void> => {
+    const full: PromiseWithResolvers<undefined> = Promise.withResolvers<undefined>();
     let open: number = 0;
     let most: number = 0;
     peer.answer = (part: SentPart, response: ServerResponse): void => {
         open += 1;
         most = Math.max(most, open);
-        setTimeout((): void => {
+        if (open === DataUploadQueue.places) {
+            full.resolve(undefined);
+        }
+        void full.promise.then((): void => {
             open -= 1;
             accept(response, { state: 'ready', file: storedFile(part.head) });
-        }, 2);
+        });
     };
     const waiting: Set<number> = new Set();
     const waited: Set<number> = new Set();

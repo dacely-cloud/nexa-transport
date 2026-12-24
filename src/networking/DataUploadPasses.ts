@@ -72,6 +72,41 @@ export class DataUploadPasses {
         }
     }
 
+    /** Whether the client is restoring its lost connection now. */
+    public get restoring(): boolean {
+        return this.#connection.reconnecting;
+    }
+
+    /**
+     * Waits while the client restores a lost connection.
+     *
+     * @returns Whether there was anything to wait for. A connection that is closed for good is not
+     * waited for; the next request says so.
+     */
+    public async restored(signal: AbortSignal): Promise<boolean> {
+        signal.throwIfAborted();
+        if (!this.restoring) {
+            return false;
+        }
+        const over: PromiseWithResolvers<undefined> = Promise.withResolvers<undefined>();
+        const stop = (): void => over.reject(signal.reason);
+        const back: () => void = this.#connection.onReconnect((): void => over.resolve(undefined));
+        const gone: () => void = this.#connection.onClose((): void => {
+            if (!this.restoring) {
+                over.resolve(undefined);
+            }
+        });
+        signal.addEventListener('abort', stop, { once: true });
+        try {
+            await over.promise;
+            return true;
+        } finally {
+            signal.removeEventListener('abort', stop);
+            back();
+            gone();
+        }
+    }
+
     async #ask(hello: HelloOk): Promise<DataUploadGrant> {
         const { pass, expiresAtMs }: DataUploadPass = await this.#connection.call(
             Method.DataUploadPass,

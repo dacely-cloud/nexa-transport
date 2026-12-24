@@ -1333,9 +1333,18 @@ export class NexaClient implements ClientConnection {
     public onReconnect(listener: () => void): () => void {
         return this.#disposed ? (): void => {} : subscribe(this.#reconnectListeners, listener);
     }
-    /** Whether a lost connection is waiting for or performing another handshake. */
+    /**
+     * Whether a lost connection is waiting for or performing another handshake.
+     *
+     * @remarks
+     * A socket stops taking messages before it reports its end. The connection is lost from then
+     * on, and whether it is restored is only decided with that report.
+     */
     public get reconnecting(): boolean {
-        return !this.#disposed && this.#attempt > 0;
+        return (
+            !this.#disposed &&
+            (this.#attempt > 0 || (this.#ready && this.#socket.readyState !== WebSocket.OPEN))
+        );
     }
     /** Starts a queued retry immediately when the host resumes. An active handshake keeps ownership. */
     public resumeReconnect(): void {
