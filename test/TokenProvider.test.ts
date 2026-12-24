@@ -2,6 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import { NexaClient } from '../src/networking/NexaClient.js';
 import { TransportError, TransportErrorCode } from '../src/networking/TransportError.js';
+import { DATA_UPLOAD } from 'nexa-protocol/analytics/DataUploadLimits.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import { hello, TestGateway, type Request } from './Support.js';
 
@@ -90,7 +91,8 @@ it('resuming after an abnormal close starts one fresh handshake without waiting 
     expect(issued).toBe(1);
     expect(connected.reconnecting).toBe(true);
     connected.resumeReconnect();
-    expect(issued).toBe(2);
+    connected.resumeReconnect();
+    await expect.poll((): number => issued).toBe(2);
     connected.resumeReconnect();
     renewal.resolve('second');
     await restored;
@@ -177,4 +179,42 @@ it.each(Object.values(Refusal))(
         });
         expect(issued).toBe(tries);
     },
+);
+
+it.each([
+    { answer: 'away', status: 502 },
+    { answer: 'here', status: 204 },
+])(
+    'takes tickets for a gateway that is $answer only as often as it is worth it',
+    async ({ status }: { readonly status: number }): Promise<void> => {
+        gateway = new TestGateway();
+        const issued: number[] = [];
+        client = await NexaClient.connect({
+            url: await gateway.url(),
+            tokenProvider: (): Promise<string> => {
+                issued.push(performance.now());
+                return issued.length === 1
+                    ? Promise.resolve('ticket')
+                    : Promise.reject(new Error('Could not issue Nexa ticket'));
+            },
+        });
+        let asked: number = 0;
+        gateway.httpHandler = (request, response): void => {
+            asked += Number(request.method === 'HEAD' && request.url === DATA_UPLOAD.path);
+            response.writeHead(status).end();
+        };
+        gateway.handler = (socket: WebSocket): void => {
+            socket.close(1001, 'restart');
+        };
+        await expect(client.call(Method.Health, {})).rejects.toThrow();
+        await expect.poll((): number => asked, { timeout: 25_000 }).toBe(8);
+        const taken: number = issued.length - 1;
+        if (status === 204) {
+            expect(taken).toBeGreaterThanOrEqual(7);
+        } else {
+            expect(taken).toBeGreaterThanOrEqual(3);
+            expect(taken).toBeLessThanOrEqual(5);
+        }
+    },
+    30_000,
 );
