@@ -72,6 +72,7 @@ import { methodValidators } from 'nexa-protocol/schema/MethodValidators.js';
 import * as validators from 'nexa-protocol/schema/Validators.js';
 import { PendingRequests } from './PendingRequests.js';
 import { ReconnectSchedule } from './ReconnectSchedule.js';
+import { GatewayPresence } from './GatewayPresence.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 import { SessionFilePager } from './SessionFilePager.js';
 import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js';
@@ -477,6 +478,7 @@ export class NexaClient implements ClientConnection {
     #retryTimer: ReturnType<typeof setTimeout> | undefined;
     #restore: Promise<void> | undefined;
     #attempt: number = 0;
+    readonly #presence: GatewayPresence = new GatewayPresence();
     readonly #subscriptions: Set<string> = new Set();
     readonly #reconnectListeners: Set<() => void> = new Set();
     readonly #inbound: InboundCapacity;
@@ -766,6 +768,7 @@ export class NexaClient implements ClientConnection {
             }
             this.#ready = true;
             this.#attempt = 0;
+            this.#presence.found();
         } catch (error: unknown) {
             this.#fail(error instanceof Error ? error : new Error(String(error)));
             throw error;
@@ -1945,6 +1948,12 @@ export class NexaClient implements ClientConnection {
         let opened: boolean = false;
         try {
             if (this.#options.tokenProvider !== undefined) {
+                if (!(await this.#presence.worthTicket(this.httpOrigin))) {
+                    throw new TransportError(TransportErrorCode.Closed, 'The gateway is away');
+                }
+                if (this.#disposed) {
+                    return;
+                }
                 const token: string = await this.#options.tokenProvider();
                 if (this.#disposed) {
                     return;
