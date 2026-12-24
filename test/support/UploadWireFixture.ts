@@ -53,6 +53,8 @@ export class UploadPeer {
     public readonly parts: SentPart[] = [];
     /** How long the passes this gateway issues last. */
     public passMs: number = 1_800_000;
+    /** How often a client opened a connection for files before it had one. */
+    public opened: number = 0;
     /** Answers the next upload requests. */
     public answer: PartHandler = (): void => {};
     #passes: number = 0;
@@ -75,6 +77,11 @@ export class UploadPeer {
             socket.send(JSON.stringify({ id: request.id, ok: true, result }));
         };
         gateway.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+            if (request.method === 'HEAD') {
+                this.opened += 1;
+                response.writeHead(204).end();
+                return;
+            }
             const part: SentPart = sentPart(request);
             this.parts.push(part);
             this.answer(part, response);

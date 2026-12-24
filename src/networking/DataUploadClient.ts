@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
+import { DATA_UPLOAD } from 'nexa-protocol/analytics/DataUploadLimits.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { DataUploadOptions } from '../interface/DataUploadOptions.js';
 import type { ClientConnection } from './ClientConnection.js';
@@ -15,6 +16,25 @@ import type { DataUploadPasses } from './DataUploadPasses.js';
 
 /** Sends files over HTTP for a signed-in connection. */
 export class DataUploadClient {
+    /**
+     * Opens the connection a file will go over, which is not the one of the client's calls.
+     *
+     * @remarks
+     * A new connection costs the first file several round trips. An upload that finds none opens
+     * its own, so a failure here says nothing.
+     */
+    public static async open(client: ClientConnection): Promise<void> {
+        try {
+            await fetch(client.httpOrigin + DATA_UPLOAD.path, {
+                method: 'HEAD',
+                credentials: 'omit',
+                redirect: 'error',
+            });
+        } catch {
+            /** The upload itself reports a gateway that cannot be reached. */
+        }
+    }
+
     /** Sends one file; see `NexaClient.uploadData`. */
     public static async upload(
         client: ClientConnection,
