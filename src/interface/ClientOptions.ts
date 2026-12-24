@@ -31,7 +31,7 @@ export interface ClientOptions {
     readonly url: string;
     /** Nexa token, or a previously provisioned device token. */
     readonly apiKey?: string;
-    /** Obtains a fresh single-use token for every socket, including reconnects. Mutually exclusive with other credentials. */
+    /** Obtains a fresh single-use token for every socket, including reconnects. Mutually exclusive with other credentials. A lost connection is tried again after any failure here except a TransportError that is Remote and not retryable, which says that the account was refused. */
     readonly tokenProvider?: () => Promise<string>;
     /** Stable device id for paired-device authentication. */
     readonly deviceId?: string;

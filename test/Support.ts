@@ -1,3 +1,4 @@
+import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { AddressInfo } from 'node:net';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -62,6 +63,8 @@ export class TestGateway {
     public readonly upgradeUrls: string[] = [];
     /** Handler used after the connect handshake. */
     public handler: (socket: WebSocket, request: Request) => void = (): void => {};
+    /** Refuses the connect handshake with this answer. */
+    public refusal: WireError | undefined;
     /** Captured plain HTTP requests in arrival order. */
     public readonly httpRequests: HttpRequest[] = [];
     /** Answers a plain HTTP request once its whole body arrived. */
@@ -122,7 +125,13 @@ export class TestGateway {
                         socket.close();
                         return;
                     }
-                    socket.send(JSON.stringify({ id: request.id, ok: true, result: greeting }));
+                    socket.send(
+                        JSON.stringify(
+                            this.refusal === undefined
+                                ? { id: request.id, ok: true, result: greeting }
+                                : { id: request.id, ok: false, error: this.refusal },
+                        ),
+                    );
                 } else {
                     this.handler(socket, request);
                 }

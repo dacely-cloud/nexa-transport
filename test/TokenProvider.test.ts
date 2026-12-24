@@ -1,6 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import { NexaClient } from '../src/networking/NexaClient.js';
+import { TransportError, TransportErrorCode } from '../src/networking/TransportError.js';
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import { hello, TestGateway, type Request } from './Support.js';
 
@@ -128,3 +129,52 @@ it('does not replace a session ticket with a gateway-issued reusable token', asy
         }),
     ).rejects.toThrow('cannot accept a gateway token');
 });
+
+const Refusal = { SignedOut: 'signed out', TooOld: 'app too old', Revoked: 'revoked' } as const;
+type Refusal = (typeof Refusal)[keyof typeof Refusal];
+
+it.each(Object.values(Refusal))(
+    'a refused client does not try again: %s',
+    async (refusal: Refusal): Promise<void> => {
+        gateway = new TestGateway();
+        let issued: number = 0;
+        client = await NexaClient.connect({
+            url: await gateway.url(),
+            tokenProvider: (): Promise<string> =>
+                ++issued > 1 && refusal === Refusal.SignedOut
+                    ? Promise.reject(
+                          new TransportError(TransportErrorCode.Remote, 'Sign in again', {
+                              code: 'auth',
+                              message: 'Sign in again',
+                              retryable: false,
+                          }),
+                      )
+                    : Promise.resolve(`ticket-${issued}`),
+        });
+        const connected: NexaClient = client;
+        const ended: Promise<void> = new Promise<void>((resolve): void => {
+            connected.onClose((): void =>
+                queueMicrotask((): void => {
+                    if (!connected.reconnecting) {
+                        resolve();
+                    }
+                }),
+            );
+        });
+        if (refusal === Refusal.TooOld) {
+            gateway.refusal = { code: 'protocol', message: 'Update now', retryable: false };
+        }
+        gateway.handler = (socket: WebSocket): void => {
+            socket.close(refusal === Refusal.Revoked ? 1008 : 1001, 'ended');
+        };
+        await expect(connected.call(Method.Health, {})).rejects.toThrow();
+        await ended;
+        const tries: number = issued;
+        expect(tries).toBe(refusal === Refusal.Revoked ? 1 : 2);
+        connected.resumeReconnect();
+        await new Promise<void>((resolve): void => {
+            setTimeout(resolve, 1200);
+        });
+        expect(issued).toBe(tries);
+    },
+);
