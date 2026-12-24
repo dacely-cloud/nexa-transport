@@ -1,16 +1,37 @@
-import type { ConversationDataUpload } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
-import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
+// SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
+// SPDX-License-Identifier: LicenseRef-Proprietary
 
-/** Controls one immutable, explicitly placed upload without adding source bytes to an agent request. */
+import type { DataUploadDestination } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
+
+/** Where one file goes and how its sender follows it. */
 export interface DataUploadOptions {
-    /** Exact conversation/private-generation/provider comparison returned by authenticated target discovery. */
-    readonly context: DataUploadContext;
-    /** Retain this exact ID/context/declaration for acknowledgment recovery; never replace an uncertain original automatically. */
+    /**
+     * An existing conversation at the destination last seen for it, or a new one.
+     *
+     * @remarks
+     * Files that name the same creation land in the same new conversation; the returned file's
+     * `context` names it.
+     */
+    readonly target: DataUploadDestination;
+    /**
+     * The identity of this file.
+     *
+     * @remarks
+     * Calling again with the same identity, target, name and size continues the file or returns
+     * it when it is already stored, so it is never stored twice.
+     */
     readonly requestId: string;
-    /** Cancels observation and requests cleanup of the exact unfinished source when known. */
+    /** Withdraws the file: its requests stop and the gateway removes what it stored of it. */
     readonly signal?: AbortSignal;
-    /** Reports acknowledged bytes, never queued or merely read bytes. */
+    /** Reports the bytes the gateway acknowledged, never bytes that were only sent. */
     readonly onProgress?: (uploadedBytes: bigint, totalBytes: bigint) => void;
-    /** Exposes the original server identity before source slices are read. */
-    readonly onStarted?: (upload: ConversationDataUpload) => void;
+    /**
+     * Tells whether the file waits for its turn behind other files or is on its way.
+     *
+     * @remarks
+     * Called with true when nothing of the file moves because this client or the gateway has no
+     * place for it, and with false when some of it is sent again. A file that never waits is
+     * never reported.
+     */
+    readonly onWaiting?: (waiting: boolean) => void;
 }

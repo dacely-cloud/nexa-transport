@@ -1,32 +1,48 @@
-import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
+// SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
+// SPDX-License-Identifier: LicenseRef-Proprietary
 
-/** A proved cancellation differs from an unconfirmed transfer or publication. */
-export const DataUploadFailureState = { Canceled: 'canceled', Unconfirmed: 'unconfirmed' } as const;
-/** No timeout, disconnect or cancellation request alone proves native cleanup. */
-export type DataUploadFailureState =
-    (typeof DataUploadFailureState)[keyof typeof DataUploadFailureState];
-/** Callers retain this exact original rather than constructing a replacement upload after uncertainty. */
+import type { DataUploadDestination } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
+import type { DataUploadTarget } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
+
+/** What a file was sent as; sending the same again continues it. */
 export interface DataUploadOriginal {
-    readonly context: DataUploadContext;
+    readonly target: DataUploadDestination;
     readonly requestId: string;
     readonly filename: string;
     readonly byteLength: string;
 }
-/** Safe metadata supports explicit same-original recovery without exposing source bytes or account credentials. */
+
+/**
+ * A file that did not arrive; its message is the reason, for the person to read.
+ *
+ * @remarks
+ * The gateway keeps what it stored of the file, so another try with the same original continues it.
+ */
 export class DataUploadFailure extends Error {
-    /** The native source remains retained unless its state was authoritatively canceled. */
+    /** Describes the failure of `original`. */
     public constructor(
         public readonly original: DataUploadOriginal,
-        public readonly uploadId: string | null,
-        public readonly state: DataUploadFailureState,
         cause: unknown,
     ) {
-        super(
-            state === DataUploadFailureState.Canceled
-                ? 'This file upload was canceled. Select the file again to start a new upload.'
-                : 'File upload did not finish. Retain its original request and upload ID for recovery; its delivery or cleanup may be unconfirmed.',
-            { cause },
-        );
+        super(cause instanceof Error ? cause.message : String(cause), { cause });
         this.name = 'DataUploadFailure';
+    }
+}
+
+/**
+ * The conversation has no destination for files yet, and nothing was stored.
+ *
+ * @remarks
+ * The person chooses one of the target's destinations; the file is then sent again with the
+ * chosen context.
+ */
+export class DataUploadTargetRequired extends Error {
+    /** Carries the choices the gateway named for `original`. */
+    public constructor(
+        public readonly original: DataUploadOriginal,
+        public readonly target: DataUploadTarget,
+    ) {
+        super('Choose where the files of this conversation go');
+        this.name = 'DataUploadTargetRequired';
     }
 }

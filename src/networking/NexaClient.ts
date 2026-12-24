@@ -22,8 +22,10 @@ import { SessionHistoryReader } from './SessionHistoryReader.js';
 import { SessionArchiveRequests } from './SessionArchiveRequests.js';
 import type { SessionHistoryRecord } from 'nexa-protocol/gateway/HistoryTypes.js';
 import { DataUploadClient } from './DataUploadClient.js';
+import { DataUploadPasses } from './DataUploadPasses.js';
+import { DataUploadQueue } from './DataUploadQueue.js';
 import type { DataUploadOptions } from '../interface/DataUploadOptions.js';
-export { DataUploadFailure, DataUploadFailureState } from './DataUploadFailure.js';
+export { DataUploadFailure, DataUploadTargetRequired } from './DataUploadFailure.js';
 export type { DataUploadOriginal } from './DataUploadFailure.js';
 export type { DataUploadOptions } from '../interface/DataUploadOptions.js';
 import { materializeError, rethrow } from './ErrorStack.js';
@@ -499,6 +501,8 @@ export class NexaClient implements ClientConnection {
     readonly #options: ClientOptions;
     readonly #attachments: Set<(attachment: ReceivedAttachment) => void | Promise<void>> =
         new Set();
+    readonly #uploadPasses: DataUploadPasses = new DataUploadPasses(this);
+    readonly #uploadQueue: DataUploadQueue = new DataUploadQueue();
     readonly #attachmentProgress: Set<(progress: AttachmentProgress) => void> = new Set();
     readonly #events: Set<(event: GatewayEvent) => void> = new Set();
     readonly #closeListeners: Set<(error: Error) => void> = new Set();
@@ -1273,13 +1277,36 @@ export class NexaClient implements ClientConnection {
     public onSequenceGap(listener: (gap: SequenceGap) => void): () => void {
         return this.#disposed ? (): void => {} : subscribe(this.#gaps, listener);
     }
-    /** Uploads a large File/Blob to disk; pass its returned path to the agent for analysis. */
+    /**
+     * Gets what an upload needs before its first byte, so that the next one starts at once.
+     *
+     * @remarks
+     * An interface calls it when a file may follow, such as when the file picker opens. Uploads
+     * work without it.
+     */
+    public async prepareUploads(): Promise<void> {
+        await Promise.all([this.#uploadPasses.get(), DataUploadClient.open(this)]);
+    }
+    /**
+     * Stores a file where its conversation's files go.
+     *
+     * @returns The stored file, once all its bytes are there under its final name.
+     * @throws {DataUploadTargetRequired} When the person has to choose a destination first.
+     * @throws {DataUploadFailure} When the file did not arrive.
+     */
     public uploadData(
         source: Blob,
         filename: string,
         options: DataUploadOptions,
     ): Promise<ConversationDataFile> {
-        return DataUploadClient.upload(this, source, filename, options);
+        return DataUploadClient.upload(
+            this,
+            this.#uploadPasses,
+            this.#uploadQueue,
+            source,
+            filename,
+            options,
+        );
     }
 
     /** Starts a bounded event stream, exposing tools, media, and native NCAP payloads. */
@@ -1307,9 +1334,18 @@ export class NexaClient implements ClientConnection {
     public onReconnect(listener: () => void): () => void {
         return this.#disposed ? (): void => {} : subscribe(this.#reconnectListeners, listener);
     }
-    /** Whether a lost connection is waiting for or performing another handshake. */
+    /**
+     * Whether a lost connection is waiting for or performing another handshake.
+     *
+     * @remarks
+     * A socket stops taking messages before it reports its end. The connection is lost from then
+     * on, and whether it is restored is only decided with that report.
+     */
     public get reconnecting(): boolean {
-        return !this.#disposed && this.#attempt > 0;
+        return (
+            !this.#disposed &&
+            (this.#attempt > 0 || (this.#ready && this.#socket.readyState !== WebSocket.OPEN))
+        );
     }
     /** Starts a queued retry immediately when the host resumes. An active handshake keeps ownership. */
     public resumeReconnect(): void {
