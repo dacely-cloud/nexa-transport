@@ -76,8 +76,8 @@ export class TestGateway {
     };
     /** Decides about each new WebSocket connection; a refused one is answered with 503. */
     public admits: () => boolean = (): boolean => true;
-    /** Opens an ephemeral loopback port. */
-    public constructor(greeting: HelloOk = hello) {
+    /** Opens an ephemeral loopback port; each handshake is answered with the greeting set then. */
+    public constructor(public greeting: HelloOk = hello) {
         this.#http = createServer((incoming: IncomingMessage, response: ServerResponse): void => {
             const chunks: Buffer[] = [];
             incoming.on('data', (chunk: Buffer): void => {
@@ -136,7 +136,7 @@ export class TestGateway {
                     socket.send(
                         JSON.stringify(
                             this.refusal === undefined
-                                ? { id: request.id, ok: true, result: greeting }
+                                ? { id: request.id, ok: true, result: this.greeting }
                                 : { id: request.id, ok: false, error: this.refusal },
                         ),
                     );
