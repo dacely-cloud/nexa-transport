@@ -1253,7 +1253,8 @@ export class NexaClient implements ClientConnection {
      * Each hello declares whether this client accepts the files the agent sends, from whether an
      * attachment handler is registered at that moment. A handler added here after connecting
      * counts from the next reconnect; pass {@link ClientOptions.onAttachment} to count from the
-     * first connection.
+     * first connection. On a slow line a file can arrive after its turn ended, so keep the
+     * connection open until every file the result lists was received or you no longer want it.
      */
     public onAttachment(
         listener: (attachment: ReceivedAttachment) => void | Promise<void>,
