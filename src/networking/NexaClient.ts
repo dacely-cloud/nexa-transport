@@ -23,6 +23,7 @@ import { SessionArchiveRequests } from './SessionArchiveRequests.js';
 import type { SessionHistoryRecord } from 'nexa-protocol/gateway/HistoryTypes.js';
 import { DataUploadClient } from './DataUploadClient.js';
 import { DataUploadPasses } from './DataUploadPasses.js';
+import { DataUploadQueue } from './DataUploadQueue.js';
 import type { DataUploadOptions } from '../interface/DataUploadOptions.js';
 export { DataUploadFailure, DataUploadTargetRequired } from './DataUploadFailure.js';
 export type { DataUploadOriginal } from './DataUploadFailure.js';
@@ -500,6 +501,7 @@ export class NexaClient implements ClientConnection {
     readonly #attachments: Set<(attachment: ReceivedAttachment) => void | Promise<void>> =
         new Set();
     readonly #uploadPasses: DataUploadPasses = new DataUploadPasses(this);
+    readonly #uploadQueue: DataUploadQueue = new DataUploadQueue();
     readonly #attachmentProgress: Set<(progress: AttachmentProgress) => void> = new Set();
     readonly #events: Set<(event: GatewayEvent) => void> = new Set();
     readonly #closeListeners: Set<(error: Error) => void> = new Set();
@@ -1296,7 +1298,14 @@ export class NexaClient implements ClientConnection {
         filename: string,
         options: DataUploadOptions,
     ): Promise<ConversationDataFile> {
-        return DataUploadClient.upload(this, this.#uploadPasses, source, filename, options);
+        return DataUploadClient.upload(
+            this,
+            this.#uploadPasses,
+            this.#uploadQueue,
+            source,
+            filename,
+            options,
+        );
     }
 
     /** Starts a bounded event stream, exposing tools, media, and native NCAP payloads. */

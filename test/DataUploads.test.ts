@@ -10,6 +10,7 @@ import {
     DataUploadTargetRequired,
     type DataUploadFailure,
 } from '../src/networking/DataUploadFailure.js';
+import { DataUploadQueue } from '../src/networking/DataUploadQueue.js';
 import {
     accept,
     failedUpload,
@@ -202,6 +203,69 @@ it.each([
     expect(peer.parts).toHaveLength(2);
     expect(peer.parts[1]?.head).toEqual(peer.parts[0]?.head);
     expect(peer.methods()).toEqual(['data.upload.pass']);
+});
+
+it('sends 200 files a few at a time and says which of them wait', async (): Promise<void> => {
+    let open: number = 0;
+    let most: number = 0;
+    peer.answer = (part: SentPart, response: ServerResponse): void => {
+        open += 1;
+        most = Math.max(most, open);
+        setTimeout((): void => {
+            open -= 1;
+            accept(response, { state: 'ready', file: storedFile(part.head) });
+        }, 2);
+    };
+    const waiting: Set<number> = new Set();
+    const waited: Set<number> = new Set();
+    await Promise.all(
+        Array.from({ length: 200 }, (_: unknown, index: number): Promise<ConversationDataFile> =>
+            peer.client.uploadData(new Blob([String(index)]), 'source.bin', {
+                target: intoChat,
+                requestId: `file-${String(index)}`,
+                onWaiting: (now: boolean): void => {
+                    waited.add(index);
+                    waiting[now ? 'add' : 'delete'](index);
+                },
+            }),
+        ),
+    );
+    expect(most).toBe(DataUploadQueue.places);
+    expect(peer.parts.map((part: SentPart): string => part.head.requestId)).toHaveLength(200);
+    expect(waited.size).toBe(200 - DataUploadQueue.places);
+    expect(waiting.size).toBe(0);
+});
+
+it('gives up the turn of a file that is removed while it waits', async (): Promise<void> => {
+    const held: [SentPart, ServerResponse][] = [];
+    peer.answer = (part: SentPart, response: ServerResponse): void => {
+        held.push([part, response]);
+    };
+    const send = (name: string, signal?: AbortSignal): Promise<ConversationDataFile> =>
+        peer.client.uploadData(new Blob([name]), 'source.bin', {
+            target: intoChat,
+            requestId: name,
+            ...(signal === undefined ? {} : { signal }),
+        });
+    const first: Promise<ConversationDataFile>[] = Array.from(
+        { length: DataUploadQueue.places },
+        (_: unknown, index: number): Promise<ConversationDataFile> => send(`file-${String(index)}`),
+    );
+    const removed: AbortController = new AbortController();
+    const failed: Promise<DataUploadFailure> = failedUpload(send('removed', removed.signal));
+    const last: Promise<ConversationDataFile> = send('last');
+    await expect.poll((): number => held.length).toBe(DataUploadQueue.places);
+    removed.abort(new Error('removed'));
+    expect((await failed).cause).toBe(removed.signal.reason);
+    peer.answer = (part: SentPart, response: ServerResponse): void =>
+        accept(response, { state: 'ready', file: storedFile(part.head) });
+    for (const [part, response] of held) {
+        accept(response, { state: 'ready', file: storedFile(part.head) });
+    }
+    await Promise.all([...first, last]);
+    expect(peer.parts.map((part: SentPart): string => part.head.requestId)).not.toContain(
+        'removed',
+    );
 });
 
 it('waits for a place while other uploads of the account take all of them', async (): Promise<void> => {

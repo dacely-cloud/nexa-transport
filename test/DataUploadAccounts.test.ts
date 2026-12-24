@@ -104,7 +104,7 @@ it('brings 200 files dropped at once through on one pass, however few the gatewa
     let open: number = 0;
     let refused: number = 0;
     peer.answer = (part: SentPart, response: ServerResponse): void => {
-        if (open >= 32) {
+        if (open >= 8) {
             refused += 1;
             response.setHeader('retry-after', '0');
             refuse(response, 429, { code: 'rate-limit', message: 'shortly', retryable: true });

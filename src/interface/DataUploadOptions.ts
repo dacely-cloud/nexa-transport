@@ -25,4 +25,13 @@ export interface DataUploadOptions {
     readonly signal?: AbortSignal;
     /** Reports the bytes the gateway acknowledged, never bytes that were only sent. */
     readonly onProgress?: (uploadedBytes: bigint, totalBytes: bigint) => void;
+    /**
+     * Tells whether the file waits for its turn behind other files or is on its way.
+     *
+     * @remarks
+     * Called with true when nothing of the file moves because this client or the gateway has no
+     * place for it, and with false when some of it is sent again. A file that never waits is
+     * never reported.
+     */
+    readonly onWaiting?: (waiting: boolean) => void;
 }

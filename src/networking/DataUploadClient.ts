@@ -13,6 +13,7 @@ import {
 } from './DataUploadFailure.js';
 import { DataUploadParts } from './DataUploadParts.js';
 import type { DataUploadPasses } from './DataUploadPasses.js';
+import type { DataUploadQueue } from './DataUploadQueue.js';
 
 /** Sends files over HTTP for a signed-in connection. */
 export class DataUploadClient {
@@ -39,11 +40,12 @@ export class DataUploadClient {
     public static async upload(
         client: ClientConnection,
         passes: DataUploadPasses,
+        queue: DataUploadQueue,
         source: Blob,
         filename: string,
         options: DataUploadOptions,
     ): Promise<ConversationDataFile> {
-        const { target, requestId, signal, onProgress }: DataUploadOptions = options;
+        const { target, requestId, signal, onProgress, onWaiting }: DataUploadOptions = options;
         signal?.throwIfAborted();
         const original: DataUploadOriginal = Object.freeze({
             target: structuredClone(target),
@@ -57,7 +59,9 @@ export class DataUploadClient {
                 source,
                 original,
                 passes,
+                queue,
                 onProgress: (uploaded: bigint): void => onProgress?.(uploaded, BigInt(source.size)),
+                onWaiting: (waiting: boolean): void => onWaiting?.(waiting),
                 signal,
             });
         } catch (error: unknown) {
