@@ -32,6 +32,7 @@ import type {
 import type {
     WorkspaceFileLink,
     WorkspaceFileReadOptions,
+    WorkspaceFileWriter,
 } from '../interface/WorkspaceFileDownloadOptions.js';
 import type {
     BrowserFilesTarget,
@@ -46,6 +47,7 @@ export type {
 export type {
     WorkspaceFileLink,
     WorkspaceFileReadOptions,
+    WorkspaceFileWriter,
 } from '../interface/WorkspaceFileDownloadOptions.js';
 import { materializeError, rethrow } from './ErrorStack.js';
 import { BinaryChunks } from 'nexa-protocol/media/BinaryChunks.js';
@@ -1377,6 +1379,21 @@ export class NexaClient implements ClientConnection {
         options: WorkspaceFileReadOptions = {},
     ): Promise<Blob> {
         return WorkspaceFileDownloads.read(this, this.#uploadPasses, file, options);
+    }
+    /**
+     * Hands a file of Files of any size over piece by piece, for a disk or for its first part.
+     *
+     * @remarks
+     * A broken line is continued where it broke while the file stays the same. The size is checked;
+     * the digest is not, because no browser takes one of bytes it does not hold together. An empty
+     * file calls `write` never.
+     */
+    public async copyWorkspaceFile(
+        file: BrowserFilesTarget,
+        write: WorkspaceFileWriter,
+        options: WorkspaceFileReadOptions = {},
+    ): Promise<void> {
+        await WorkspaceFileDownloads.copy(this, this.#uploadPasses, file, write, options);
     }
 
     /** Starts a bounded event stream, exposing tools, media, and native NCAP payloads. */

@@ -16,14 +16,14 @@ import {
 import type {
     WorkspaceFileLink,
     WorkspaceFileReadOptions,
+    WorkspaceFileWriter,
 } from '../interface/WorkspaceFileDownloadOptions.js';
 import type { ClientConnection } from './ClientConnection.js';
 import type { DataUploadGrant, DataUploadPasses } from './DataUploadPasses.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 
-/** What a file read so far has brought. */
-interface GatheredFile {
-    readonly chunks: Uint8Array<ArrayBuffer>[];
+/** How far a file has been copied. */
+interface CopiedFile {
     received: number;
     /** The size and generation, once a first answer named them. */
     byteLength: number | undefined;
@@ -85,16 +85,48 @@ export class WorkspaceFileDownloads {
         client: ClientConnection,
         passes: DataUploadPasses,
         file: BrowserFilesTarget,
-        { signal, onProgress }: WorkspaceFileReadOptions,
+        options: WorkspaceFileReadOptions,
     ): Promise<Blob> {
-        const gathered: GatheredFile = {
-            chunks: [],
-            received: 0,
-            byteLength: undefined,
-            revision: undefined,
-        };
+        const chunks: Uint8Array<ArrayBuffer>[] = [];
+        const id: string | null = await WorkspaceFileDownloads.copy(
+            client,
+            passes,
+            file,
+            (bytes: Uint8Array<ArrayBuffer>, total: bigint): boolean => {
+                if (total > BigInt(WORKSPACE_FILES.memoryBytes)) {
+                    throw new TransportError(
+                        TransportErrorCode.Limit,
+                        `A file above ${String(WORKSPACE_FILES.memoryBytes / 1024 ** 2)} MB can only be saved by the browser's own download`,
+                    );
+                }
+                chunks.push(bytes);
+                return true;
+            },
+            options,
+        );
+        const blob: Blob = new Blob(chunks);
+        if (id !== null) {
+            await WorkspaceFileDownloads.#compare(client, id, blob, options.signal);
+        }
+        return blob;
+    }
+
+    /**
+     * Hands a file over piece by piece; see `NexaClient.copyWorkspaceFile`.
+     *
+     * @returns The download whose digest the gateway knows, or null when several requests carried
+     * the file or the caller had enough
+     */
+    public static async copy(
+        client: ClientConnection,
+        passes: DataUploadPasses,
+        file: BrowserFilesTarget,
+        write: WorkspaceFileWriter,
+        { signal, onProgress }: WorkspaceFileReadOptions,
+    ): Promise<string | null> {
+        const copied: CopiedFile = { received: 0, byteLength: undefined, revision: undefined };
         for (let attempt: number = 1; ; attempt += 1) {
-            const { revision, received }: GatheredFile = gathered;
+            const { revision, received }: CopiedFile = copied;
             const response: Response = await WorkspaceFileDownloads.#ask(
                 client,
                 passes,
@@ -107,17 +139,16 @@ export class WorkspaceFileDownloads {
                 },
                 signal,
             );
-            const broken: BrokenRead | null = await WorkspaceFileDownloads.#gather(
+            const broken: BrokenRead | boolean = await WorkspaceFileDownloads.#take(
                 response,
-                gathered,
+                copied,
+                write,
                 onProgress,
             );
-            if (broken === null) {
-                const blob: Blob = new Blob(gathered.chunks);
-                if (received === 0) {
-                    await WorkspaceFileDownloads.#compare(client, response, blob, signal);
-                }
-                return blob;
+            if (typeof broken === 'boolean') {
+                return broken && received === 0
+                    ? response.headers.get(WORKSPACE_FILES.downloadHeader)
+                    : null;
             }
             signal?.throwIfAborted();
             if (broken.progressed) {
@@ -137,61 +168,66 @@ export class WorkspaceFileDownloads {
     }
 
     /**
-     * Takes the bytes of one answer.
+     * Hands on the bytes of one answer, the next ones only after the last were taken.
      *
-     * @returns Null once the file is whole.
-     * @throws When the answer does not go on with this file, or the file is too large for memory.
+     * @returns True once the file is whole, and false when the caller had enough
+     * @throws When the answer does not go on with this file, or the caller could not take the bytes
      */
-    static async #gather(
+    static async #take(
         response: Response,
-        gathered: GatheredFile,
+        copied: CopiedFile,
+        write: WorkspaceFileWriter,
         onProgress: WorkspaceFileReadOptions['onProgress'],
-    ): Promise<BrokenRead | null> {
+    ): Promise<BrokenRead | boolean> {
         const rest: number = Number(response.headers.get('content-length') ?? Number.NaN);
         const revision: string | undefined = /^"([^"]+)"$/u.exec(
             response.headers.get('etag') ?? '',
         )?.[1];
         const { body }: Response = response;
-        const total: number = gathered.received + rest;
+        const total: number = copied.received + rest;
         if (
             !Number.isSafeInteger(rest) ||
             revision === undefined ||
             body === null ||
-            (gathered.revision !== undefined &&
-                (gathered.revision !== revision || gathered.byteLength !== total))
+            (copied.revision !== undefined &&
+                (copied.revision !== revision || copied.byteLength !== total))
         ) {
             await body?.cancel();
             throw WorkspaceFileDownloads.#unexpected();
         }
-        if (total > WORKSPACE_FILES.memoryBytes) {
-            await body.cancel();
-            throw new TransportError(
-                TransportErrorCode.Limit,
-                `A file above ${String(WORKSPACE_FILES.memoryBytes / 1024 ** 2)} MB can only be saved by the browser's own download`,
-            );
-        }
-        gathered.revision = revision;
-        gathered.byteLength = total;
-        const before: number = gathered.received;
+        copied.revision = revision;
+        copied.byteLength = total;
+        const before: number = copied.received;
         const reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> = body.getReader();
-        try {
-            for (;;) {
-                const step: ReadableStreamReadResult<Uint8Array<ArrayBuffer>> = await reader.read();
-                if (step.done) {
-                    break;
-                }
-                gathered.chunks.push(step.value);
-                gathered.received += step.value.byteLength;
-                onProgress?.(BigInt(gathered.received), BigInt(total));
+        for (;;) {
+            let step: ReadableStreamReadResult<Uint8Array<ArrayBuffer>>;
+            try {
+                step = await reader.read();
+            } catch (error: unknown) {
+                return { cause: error, progressed: copied.received > before };
             }
-        } catch (error: unknown) {
-            return { cause: error, progressed: gathered.received > before };
+            if (step.done) {
+                break;
+            }
+            let more: boolean = false;
+            try {
+                more = await write(step.value, BigInt(total));
+            } finally {
+                if (!more) {
+                    void reader.cancel().catch((): void => {});
+                }
+            }
+            if (!more) {
+                return false;
+            }
+            copied.received += step.value.byteLength;
+            onProgress?.(BigInt(copied.received), BigInt(total));
         }
-        return gathered.received === total
-            ? null
+        return copied.received === total
+            ? true
             : {
                   cause: new Error('The connection ended early'),
-                  progressed: gathered.received > before,
+                  progressed: copied.received > before,
               };
     }
 
@@ -204,14 +240,10 @@ export class WorkspaceFileDownloads {
      */
     static async #compare(
         client: ClientConnection,
-        response: Response,
+        id: string,
         blob: Blob,
         signal: AbortSignal | undefined,
     ): Promise<void> {
-        const id: string | null = response.headers.get(WORKSPACE_FILES.downloadHeader);
-        if (id === null) {
-            throw WorkspaceFileDownloads.#unexpected();
-        }
         let status: WorkspaceDownloadStatus;
         try {
             for (;;) {

@@ -169,6 +169,35 @@ it('leaves a file that is too large for memory to the browser', async (): Promis
     await expect(read()).rejects.toMatchObject({ code: TransportErrorCode.Limit });
 });
 
+it('hands a file over at the pace of the writer, across a broken line, and stops when it is told to', async (): Promise<void> => {
+    serve([bytes(0, 200_000), bytes(200_000), bytes(), bytes()]);
+    const pieces: Buffer[] = [];
+    let writing: number = 0;
+    await peer.client.copyWorkspaceFile(
+        target,
+        async (piece: Uint8Array<ArrayBuffer>, total: bigint): Promise<boolean> => {
+            expect(++writing).toBe(1);
+            expect(total).toBe(BigInt(whole.byteLength));
+            await new Promise<void>((resolve: () => void): void => void setTimeout(resolve, 5));
+            pieces.push(Buffer.from(piece));
+            writing--;
+            return true;
+        },
+    );
+    expect(Buffer.compare(Buffer.concat(pieces), whole)).toBe(0);
+    let calls: number = 0;
+    await peer.client.copyWorkspaceFile(target, (): boolean => {
+        calls++;
+        return false;
+    });
+    expect(calls).toBe(1);
+    const full: Error = new Error('The disk is full');
+    await expect(
+        peer.client.copyWorkspaceFile(target, (): Promise<boolean> => Promise.reject(full)),
+    ).rejects.toBe(full);
+    expect(asked).toHaveLength(4);
+});
+
 it('names the address of a link and asks whether the browser can open it', async (): Promise<void> => {
     const id: string = 'l'.repeat(65);
     serve([
