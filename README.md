@@ -585,44 +585,43 @@ are separate operations. See `examples/Geometry.ts` for subscription cleanup.
 
 ### Large data uploads
 
-Use `uploadData` for original documents or datasets after resolving an explicit conversation target. Discovery accepts no bytes and acquires no machine. An unselected conversation needs a user-reviewed `data.upload.select` choice; a missing or offline target never falls back to the controller.
+Use `uploadData` for original documents or datasets. One HTTP request carries the file's name, size, destination and bytes; a file above 16 MiB is sent as several of them in parallel.
 
 ```ts
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
-import type { DataUploadTarget } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
+import { DataUploadTargetRequired } from 'nexa-transport';
 import type { TurnStream } from 'nexa-transport/stream';
 
 declare const file: File;
 const controller: AbortController = new AbortController();
-const target: DataUploadTarget = await client.call(Method.DataUploadTarget, {
-    sessionId: sessionKey,
-});
-if (
-    target.kind === 'unselected' ||
-    target.kind === 'unsupported' ||
-    (target.kind === 'host' && target.state !== 'authorized')
-) {
-    throw new Error('Choose an available upload destination before reading the file.');
+try {
+    const uploaded: ConversationDataFile = await client.uploadData(file, file.name, {
+        target: { create: crypto.randomUUID() },
+        requestId: crypto.randomUUID(),
+        signal: controller.signal,
+        onProgress: (bytes: bigint, total: bigint): void => console.log(bytes, total),
+    });
+    const turn: TurnStream = client.stream({
+        conversationId: uploaded.context.sessionId,
+        uploadedSources: [uploaded.id],
+        message: `Analyze the entire dataset at ${JSON.stringify(uploaded.path)} using import_dataset and query_dataset.`,
+    });
+} catch (error: unknown) {
+    if (!(error instanceof DataUploadTargetRequired)) {
+        throw error;
+    }
+    console.log('Ask the person where the files go:', error.target);
 }
-const requestId: string = crypto.randomUUID();
-const uploaded: ConversationDataFile = await client.uploadData(file, file.name, {
-    context: target.context,
-    requestId,
-    signal: controller.signal,
-    onProgress: (bytes: bigint, total: bigint): void => console.log(bytes, total),
-});
-const turn: TurnStream = client.stream({
-    conversationId: uploaded.context.sessionId,
-    uploadedSources: [uploaded.id],
-    message: `Analyze the entire dataset at ${JSON.stringify(uploaded.path)} using import_dataset and query_dataset.`,
-});
 ```
 
-For a new conversation, call `Method.DataUploadCreate` with a retained request ID. This reuses Nexa's empty-conversation creator without starting a model or managed VM. `DataUploadTarget` distinguishes an untouched selection, a selected full-computer connector, an explicitly configured local/normal workspace, and unsupported restricted selections. `data.upload.select` requires the exact target context, one immutable request ID and an explicit Host or normal-workspace choice. Its original receipt can differ from its latest target after a concurrent change; review that change instead of silently accepting it.
+- **Destination.** `target` is `{ create: id }` for a new conversation or `{ context }` for an existing one. Files that name the same `create` land in the same new conversation, whichever arrives first; the returned file's `context` names it. The context of an existing conversation comes from an earlier file, `data.upload.target` or a confirmed `data.upload.select`. The gateway checks ownership, provider and destination again for every request and refuses a changed one.
+- **Choice needed.** `DataUploadTargetRequired` means that the conversation has no destination yet and nothing was stored. Let the person choose with `data.upload.select`, then upload again with the chosen context. A missing or offline destination is never replaced by another one.
+- **Done.** The promise resolves when the whole file is stored under its final name. `onProgress` counts bytes the gateway acknowledged. Send `uploadedSources` with the file's conversation; the returned path is only descriptive.
+- **Failure.** The message of `DataUploadFailure` is the reason. Calling again with the same `requestId`, target, name and size continues the file, or returns it when it is already stored.
+- **Removal.** Aborting `signal` stops the requests and withdraws the file.
+- **Speed.** `client.prepareUploads()` gets the upload pass ahead of time, for example when the file picker opens. The pass is held in memory, lasts 30 minutes and is replaced by itself.
 
-The required `DataUploadOptions.context` pins the conversation, selection revision and opaque owner/provider freshness commitment. The server independently rechecks ownership, provider, permissions and the actual acquired assignment before accepting bytes. Keep `requestId`, context and the file declaration unchanged for explicit recovery. Start reports an exact acknowledged offset and receiving/publishing/complete/canceled/unconfirmed state. Recovery resumes the same receiving source or observes its original publication; it never allocates a replacement for uncertainty. `DataUploadFailure` retains this original metadata and a known upload ID when available. A cancellation request alone does not prove native cleanup.
-
-Slices are negotiated up to 4 MiB and reduced to the gateway's frame and memory budgets; only one source slice is in flight. Progress counts acknowledged bytes as `bigint`. Host uploads currently advertise a 1 GiB file limit and share a 2 GiB durable source budget with other native publications; normal managed uploads preserve their 100 GiB server limit. The browser UI caps individual attachments at 1 GiB. Native publication streams the same durable Mongo source without controller filesystem staging. Its final observation is caller-cancelable and bounded to six hours; each native operation has its own shorter bounds. A returned path is descriptive: send `uploadedSources` with the exact conversation so Nexa verifies the actual prepared target before interpreting it. The server must advertise the current `data.upload.*` contracts and grant write scope. For Node files, use a file-backed Blob to keep memory bounded. Upload alone makes no model call.
+Host uploads allow 1 GiB per file, managed ones 100 GiB. In Node, use a file-backed Blob to keep memory bounded. An upload makes no model call.
 
 For inline CSV, TSV, JSON, JSONL, PDF and Office files, use `NexaMedia.document(file)`. It preserves `File.name` and infers the MIME type from the filename when the browser leaves `File.type` empty. Nexa can import structured attachments directly by their media ID using `import_dataset`, then run full-data SQL with `query_dataset`. Word `.docx` text is available through `extract_document`.
 

@@ -1,101 +1,160 @@
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
-import type { DataUpload, DataUploadTransfer } from 'nexa-protocol/analytics/DataUploadTypes.js';
-import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
-import type { Request } from '../Support.js';
+import type { ServerResponse } from 'node:http';
+import type { WebSocket } from 'ws';
+import type {
+    DataUploadAnswer,
+    DataUploadDestination,
+    DataUploadHead,
+} from 'nexa-protocol/analytics/ConversationUploadRequests.js';
+import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
+import { DataUploadFrame } from 'nexa-protocol/analytics/DataUploadFrame.js';
+import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
+import { DataUploadFailure } from '../../src/networking/DataUploadFailure.js';
+import { NexaClient } from '../../src/networking/NexaClient.js';
+import { TestGateway, type HttpRequest, type Request } from '../Support.js';
 
-/** Fixed explicit placement is test-only metadata; no real account, host or workspace is contacted. */
-export const uploadContext: DataUploadContext = {
-    sessionId: 'chat',
-    selectionRevision: 'c'.repeat(64),
-    ownerSha256: 'd'.repeat(64),
+/** An existing conversation; no real account, host or workspace is contacted. */
+export const intoChat: DataUploadDestination = {
+    context: {
+        sessionId: 'chat',
+        selectionRevision: 'c'.repeat(64),
+        ownerSha256: 'd'.repeat(64),
+    },
 };
-/** The id every upload fixture uses. */
-export const uploadId: string = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-/** A part endpoint offer for {@link uploadId}. */
-export function uploadTransfer(
-    partBytes: number,
-    parallelParts: number,
-    capability: string = 'c'.repeat(43),
-): DataUploadTransfer {
-    return {
-        path: `/v1/uploads/${uploadId}`,
-        capability,
-        partBytes: String(partBytes),
-        parallelParts,
-        expiresAtMs: String(Date.now() + 60_000),
-    };
+
+/** One upload request as a gateway reads it. */
+export interface SentPart {
+    readonly head: DataUploadHead;
+    readonly bytes: Uint8Array;
+    readonly request: HttpRequest;
 }
-/** A completed upload of `byteLength` bytes published at `path`. */
-export function uploadedFile(filename: string, byteLength: number, path: string): JsonValue {
+
+/** Answers one upload request, or leaves it open. */
+export type PartHandler = (part: SentPart, response: ServerResponse) => void;
+
+/** Reads an upload request's body, or fails the test on one that is not framed. */
+function sentPart(request: HttpRequest): SentPart {
+    const length: number | undefined = DataUploadFrame.headLength(request.body);
+    const end: number = DataUploadFrame.prefixBytes + (length ?? 0);
+    const head: DataUploadHead | undefined = DataUploadFrame.head(
+        request.body.subarray(DataUploadFrame.prefixBytes, end),
+    );
+    if (length === undefined || head === undefined) {
+        throw new Error('An upload request is not framed');
+    }
+    return { head, bytes: request.body.subarray(end), request };
+}
+
+/** A gateway that issues passes and hands upload requests to its test. */
+export class UploadPeer {
+    /** Upload requests in the order their last byte arrived. */
+    public readonly parts: SentPart[] = [];
+    /** How long the passes this gateway issues last. */
+    public passMs: number = 1_800_000;
+    /** Answers the next upload requests. */
+    public answer: PartHandler = (): void => {};
+    #passes: number = 0;
+
+    private constructor(
+        public readonly gateway: TestGateway,
+        public readonly client: NexaClient,
+    ) {
+        gateway.handler = (socket: WebSocket, request: Request): void => {
+            if (request.method === 'data.upload.pass') {
+                this.#passes += 1;
+            }
+            const result: object =
+                request.method === 'data.upload.pass'
+                    ? {
+                          pass: `pass-${String(this.#passes)}-`.padEnd(80, 'p'),
+                          expiresAtMs: String(Date.now() + this.passMs),
+                      }
+                    : { ok: true };
+            socket.send(JSON.stringify({ id: request.id, ok: true, result }));
+        };
+        gateway.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+            const part: SentPart = sentPart(request);
+            this.parts.push(part);
+            this.answer(part, response);
+        };
+    }
+
+    /** Starts a gateway with one connected client. */
+    public static async open(): Promise<UploadPeer> {
+        const gateway: TestGateway = new TestGateway();
+        return new UploadPeer(
+            gateway,
+            await NexaClient.connect({ url: await gateway.url(), reconnect: false }),
+        );
+    }
+
+    /** Methods the client called after its handshake. */
+    public methods(): readonly string[] {
+        return this.gateway.requests
+            .map((request: Request): string => request.method)
+            .filter((method: string): boolean => method !== 'connect');
+    }
+
+    /** Offsets of the received requests, lowest first. */
+    public offsets(): readonly number[] {
+        return this.parts
+            .map((part: SentPart): number => Number(part.head.offset))
+            .toSorted((left: number, right: number): number => left - right);
+    }
+
+    /** Closes both ends. */
+    public async close(): Promise<void> {
+        this.client.close();
+        await this.gateway.close();
+    }
+}
+
+/** The stored file a request's head describes. */
+export function storedFile(head: DataUploadHead): ConversationDataFile {
     return {
-        id: uploadId,
-        filename,
-        byteLength: String(byteLength),
-        context: { ...uploadContext },
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        filename: head.filename,
+        byteLength: head.byteLength,
+        context:
+            'context' in head.target
+                ? head.target.context
+                : {
+                      sessionId: 'new-chat',
+                      selectionRevision: 'a'.repeat(64),
+                      ownerSha256: 'b'.repeat(64),
+                  },
         state: 'complete',
-        offset: String(byteLength),
-        path,
+        offset: head.byteLength,
+        path: `/workspace/${head.filename}`,
         sha256: null,
     };
 }
-/** Current closed replies remain distinct for admission, offsets, completion and cancellation. */
-export function uploadReply(
-    request: Request,
-    value: DataUpload,
-    transfer?: DataUploadTransfer,
-): JsonValue {
-    if (request.method === 'data.upload.cancel') {
-        return { ok: true };
-    }
-    const common = {
-        id: value.id,
-        filename: value.filename,
-        byteLength: value.byteLength,
-        context: { ...uploadContext },
-    };
-    if (request.method === 'data.upload.start') {
-        return {
-            ...common,
-            state: 'receiving',
-            offset: '0',
-            ...(transfer === undefined ? {} : { transfer: { ...transfer } }),
-        };
-    }
-    const path: string =
-        'path' in value && typeof value.path === 'string' ? value.path : '/workspace/source.bin';
-    return { ...common, state: 'complete', offset: value.byteLength, path, sha256: null };
+
+/** Accepts a request. */
+export function accept(response: ServerResponse, answer: DataUploadAnswer): void {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
 }
 
-/** Tests inspect the typed cause without unsafe framework matchers or discarding retained original metadata. */
+/** Refuses a request as a gateway does. */
+export function refuse(response: ServerResponse, status: number, error: WireError): void {
+    response
+        .writeHead(status, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error }));
+}
+
+/** The failure of an upload that must not succeed. */
 export async function failedUpload(
-    request: Promise<
-        import('nexa-protocol/analytics/ConversationUploadTypes.js').ConversationDataFile
-    >,
-): Promise<import('../../src/networking/DataUploadFailure.js').DataUploadFailure> {
+    upload: Promise<ConversationDataFile>,
+): Promise<DataUploadFailure> {
     try {
-        await request;
+        await upload;
     } catch (error: unknown) {
-        const { DataUploadFailure } = await import('../../src/networking/DataUploadFailure.js');
         if (error instanceof DataUploadFailure) {
             return error;
         }
         throw error;
     }
     throw new Error('Expected an upload failure');
-}
-/** Native observations are surfaced without guessing an error class or encoding. */
-export async function uploadFailureReason(
-    request: Promise<
-        import('nexa-protocol/analytics/ConversationUploadTypes.js').ConversationDataFile
-    >,
-): Promise<string> {
-    const failure: import('../../src/networking/DataUploadFailure.js').DataUploadFailure =
-        await failedUpload(request);
-    if (!(failure.cause instanceof Error)) {
-        throw failure;
-    }
-    return failure.cause.message;
 }

@@ -1,85 +1,117 @@
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
+import {
+    DataUploadAnswerState,
+    type DataUploadAnswer,
+} from 'nexa-protocol/analytics/ConversationUploadRequests.js';
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
-import type { DataUploadTransfer } from 'nexa-protocol/analytics/DataUploadTypes.js';
+import { DataUploadFrame } from 'nexa-protocol/analytics/DataUploadFrame.js';
+import { DATA_UPLOAD } from 'nexa-protocol/analytics/DataUploadLimits.js';
+import { ErrorCode } from 'nexa-protocol/core/ErrorTypes.js';
 import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
-import { dataUploadPartReceipt, error as wireError } from 'nexa-protocol/schema/Validators.js';
+import { dataUploadAnswer, error as wireError } from 'nexa-protocol/schema/Validators.js';
+import { DataUploadTargetRequired, type DataUploadOriginal } from './DataUploadFailure.js';
+import type { DataUploadPasses } from './DataUploadPasses.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 
-/** One upload whose bytes travel as direct HTTP parts. */
+/** One file to send. */
 export interface DataUploadPartsRequest {
-    /** HTTP origin of the gateway that started the upload. */
+    /** HTTP origin of the gateway. */
     readonly origin: string;
     readonly source: Blob;
-    readonly uploadId: string;
-    /** Bytes the gateway already holds from the start of the file. */
-    readonly offset: number;
-    readonly transfer: DataUploadTransfer;
-    /** Starts the same upload again for a fresh capability after the current one expired. */
-    readonly renew: () => Promise<DataUploadTransfer>;
+    readonly original: DataUploadOriginal;
+    readonly passes: DataUploadPasses;
     readonly onProgress: (uploadedBytes: bigint) => void;
     readonly signal: AbortSignal | undefined;
 }
 
+/** What one HTTP request came back with. */
+interface PartReply {
+    readonly response: Response;
+    readonly body: unknown;
+}
+
 /**
- * Sends an upload's remaining bytes as parallel `POST` parts and returns the published file when a
- * part completed the upload.
+ * Sends a file as `POST` requests that each carry its name, size, destination and some of its
+ * bytes, and returns the stored file.
  *
  * @remarks
- * Each part body is a slice of the caller's Blob, so the bytes are read by the platform's HTTP stack
- * without a copy on the calling thread. A part is acknowledged only after the gateway made it
- * durable; progress counts acknowledged bytes. A part is sent again, at the same offset, when it
- * failed in transit, when the gateway marks its refusal retryable, and when a proxy in front of the
- * gateway answered with a timeout, overload or server status and no gateway error (an edge such as
- * Cloudflare answers 520-530 when the origin connection broke). Parts are positional, so a repeat
- * rewrites the same bytes, and a repeat of a part that already completed the upload answers with its
- * outcome. An expired capability is renewed once for all parts in flight. The first other failure
- * stops every part.
+ * A file up to `DATA_UPLOAD.partBytes` is one request; a larger one is several, which differ only in
+ * their offset and run in parallel. Each body holds a slice of the caller's Blob, so the bytes are
+ * read by the platform's HTTP stack without a copy on the calling thread. An answer means that the
+ * gateway stored the bytes; progress counts acknowledged bytes.
+ *
+ * A request is sent again when it failed in transit, when the gateway marks its refusal retryable,
+ * and when a proxy in front of the gateway answered with a timeout, overload or server status and
+ * no gateway error (an edge such as Cloudflare answers 520-530 when the origin connection broke).
+ * Requests are positional, so a repeat rewrites the same bytes, and a repeat of the one that
+ * completed the file is answered with the file. A refused pass is replaced once per request. While
+ * the account's other uploads take all its places, a request waits for one.
+ * Parts the gateway already holds from an earlier try are skipped once an answer says so. When every
+ * part was acknowledged and none brought the file, the gateway lost some of the bytes, and the file
+ * continues from the offset it named last. The first other failure stops every request.
  */
 export class DataUploadParts {
-    static readonly #maximumPartBytes: number = 64 * 1024 * 1024;
     static readonly #attempts: number = 5;
-    static readonly #renewals: number = 3;
     static readonly #maximumDelayMs: number = 30_000;
     readonly #request: DataUploadPartsRequest;
-    readonly #partBytes: number;
-    readonly #parallel: number;
     readonly #stop: AbortController = new AbortController();
     readonly #signal: AbortSignal;
-    #transfer: DataUploadTransfer;
-    #renewal: Promise<DataUploadTransfer> | null = null;
-    #renewed: number = 0;
-    #next: number;
-    #acknowledged: number;
+    /** Where the next part starts. */
+    #next: number = 0;
+    /** The prefix the gateway named last as stored without a gap. */
+    #stored: number = 0;
+    #acknowledged: number = 0;
     #file: ConversationDataFile | null = null;
 
     private constructor(request: DataUploadPartsRequest) {
         this.#request = request;
-        this.#transfer = DataUploadParts.#checked(request.transfer, request.uploadId);
-        this.#partBytes = Number(this.#transfer.partBytes);
-        this.#parallel = this.#transfer.parallelParts;
         this.#signal =
             request.signal === undefined
                 ? this.#stop.signal
                 : AbortSignal.any([request.signal, this.#stop.signal]);
-        this.#next = request.offset;
-        this.#acknowledged = request.offset;
     }
 
-    /** Sends every byte after `request.offset`; the file is present when the last part published it. */
-    public static async send(
-        request: DataUploadPartsRequest,
-    ): Promise<ConversationDataFile | null> {
-        return new DataUploadParts(request).#run();
+    /**
+     * Sends the whole file.
+     *
+     * @throws {DataUploadTargetRequired} When the person has to choose a destination first.
+     */
+    public static async send(request: DataUploadPartsRequest): Promise<ConversationDataFile> {
+        return await new DataUploadParts(request).#run();
     }
 
-    async #run(): Promise<ConversationDataFile | null> {
-        const length: number = this.#request.source.size;
-        const parts: number = Math.ceil((length - this.#next) / this.#partBytes);
+    async #run(): Promise<ConversationDataFile> {
+        const { size }: Blob = this.#request.source;
+        for (let round: number = 1; ; round += 1) {
+            await this.#round();
+            if (this.#file !== null) {
+                return this.#file;
+            }
+            if (round >= DataUploadParts.#attempts) {
+                throw new TransportError(
+                    TransportErrorCode.Protocol,
+                    'The gateway took every byte of the file but did not store it',
+                );
+            }
+            await this.#delay(DataUploadParts.#backoff(round));
+            this.#next = Math.max(0, Math.min(this.#stored, size - 1));
+            this.#acknowledged = this.#next;
+        }
+    }
+
+    /** Sends every part from the next one on, several at a time; an empty file is one part. */
+    async #round(): Promise<void> {
+        const left: number = this.#request.source.size - this.#next;
+        const parts: number = Math.max(1, Math.ceil(left / DATA_UPLOAD.partBytes));
         const workers: Promise<void>[] = [];
-        for (let index: number = 0; index < Math.min(this.#parallel, parts); index += 1) {
-            workers.push(this.#work());
+        for (
+            let index: number = 0;
+            index < Math.min(DATA_UPLOAD.parallelParts, parts);
+            index += 1
+        ) {
+            workers.push(this.#work(index === 0));
         }
         const settled: PromiseSettledResult<void>[] = await Promise.allSettled(workers);
         const failed: PromiseRejectedResult | undefined = settled.find(
@@ -87,22 +119,22 @@ export class DataUploadParts {
                 result.status === 'rejected',
         );
         if (failed !== undefined) {
-            throw this.#request.signal?.aborted === true
-                ? this.#request.signal.reason
-                : failed.reason;
+            throw this.#stop.signal.reason ?? failed.reason;
         }
-        return this.#file;
     }
 
-    async #work(): Promise<void> {
-        const length: number = this.#request.source.size;
+    /** Sends parts until none is left; `first` sends one even when the file has no bytes. */
+    async #work(first: boolean): Promise<void> {
+        const { size }: Blob = this.#request.source;
         try {
-            while (this.#next < length) {
+            for (let one: boolean = first; one || this.#next < size; one = false) {
                 this.#signal.throwIfAborted();
                 const start: number = this.#next;
-                const end: number = Math.min(start + this.#partBytes, length);
+                const end: number = Math.min(start + DATA_UPLOAD.partBytes, size);
                 this.#next = end;
-                await this.#part(start, end);
+                if (this.#file === null && (one || end > this.#stored)) {
+                    await this.#part(start, end);
+                }
                 this.#acknowledged += end - start;
                 this.#request.onProgress(BigInt(this.#acknowledged));
             }
@@ -113,98 +145,116 @@ export class DataUploadParts {
     }
 
     async #part(start: number, end: number): Promise<void> {
-        for (let attempt: number = 1; ; attempt += 1) {
-            const transfer: DataUploadTransfer = this.#transfer;
-            let response: Response;
+        let refused: string | undefined;
+        let attempt: number = 1;
+        let waited: number = 0;
+        for (;;) {
+            const pass: string = await this.#request.passes.get(refused);
+            this.#signal.throwIfAborted();
+            let reply: PartReply;
             try {
-                response = await fetch(
-                    `${this.#request.origin}${transfer.path}/${String(start)}?c=${transfer.capability}`,
-                    {
-                        method: 'POST',
-                        body: this.#request.source.slice(start, end),
-                        credentials: 'omit',
-                        redirect: 'error',
-                        signal: this.#signal,
-                    },
-                );
+                reply = await this.#post(pass, start, end);
             } catch (error: unknown) {
                 this.#signal.throwIfAborted();
                 if (attempt >= DataUploadParts.#attempts) {
                     throw new TransportError(
                         TransportErrorCode.Connection,
-                        `Upload part at byte ${String(start)} could not reach the gateway: ${
+                        `The file could not reach the gateway: ${
                             error instanceof Error ? error.message : String(error)
                         }`,
                     );
                 }
                 await this.#delay(DataUploadParts.#backoff(attempt));
+                attempt += 1;
                 continue;
             }
-            const body: unknown = await DataUploadParts.#json(response);
+            const { response, body }: PartReply = reply;
             if (response.ok) {
-                this.#accept(body, end);
+                this.#accept(body);
                 return;
             }
             const remote: WireError | undefined =
                 DataUploadParts.#hasError(body) && wireError(body.error) ? body.error : undefined;
-            if (response.status === 401 && this.#renewed < DataUploadParts.#renewals) {
-                await this.#renew(transfer);
+            if (response.status === 401 && refused === undefined) {
+                refused = pass;
+                continue;
+            }
+            if (remote?.code === ErrorCode.RateLimit && remote.retryable) {
+                waited += 1;
+                await this.#delay(DataUploadParts.#retryAfter(response, waited));
                 continue;
             }
             if (
                 attempt < DataUploadParts.#attempts &&
-                (remote?.retryable === true ||
-                    [429, 502, 503, 504].includes(response.status) ||
-                    (remote === undefined && DataUploadParts.#transient(response.status)))
+                (remote === undefined
+                    ? DataUploadParts.#transient(response.status)
+                    : remote.retryable)
             ) {
                 await this.#delay(DataUploadParts.#retryAfter(response, attempt));
+                attempt += 1;
                 continue;
             }
             throw new TransportError(
                 TransportErrorCode.Remote,
-                remote?.message ?? `Upload part failed with HTTP ${String(response.status)}`,
+                remote?.message ?? `The upload failed with HTTP ${String(response.status)}`,
                 remote,
             );
         }
     }
 
-    #accept(body: unknown, end: number): void {
-        if (
-            !dataUploadPartReceipt(body) ||
-            body.id !== this.#request.uploadId ||
-            BigInt(body.offset) > BigInt(this.#request.source.size) ||
-            (body.file !== undefined && body.file.id !== this.#request.uploadId)
-        ) {
-            throw new TransportError(
-                TransportErrorCode.Protocol,
-                `Gateway acknowledged the upload part ending at byte ${String(end)} with another upload`,
-            );
-        }
-        if (body.file !== undefined) {
-            this.#file = body.file;
+    /** One request without a header of its own, so a browser sends it without asking first. */
+    async #post(pass: string, start: number, end: number): Promise<PartReply> {
+        const { origin, original, source }: DataUploadPartsRequest = this.#request;
+        const response: Response = await fetch(origin + DATA_UPLOAD.path, {
+            method: 'POST',
+            body: new Blob([
+                DataUploadFrame.begin({ ...original, pass, offset: String(start) }),
+                source.slice(start, end),
+            ]),
+            credentials: 'omit',
+            redirect: 'error',
+            signal: this.#signal,
+        });
+        return { response, body: DataUploadParts.#json(await response.text()) };
+    }
+
+    #accept(body: unknown): void {
+        const answer: DataUploadAnswer = this.#answer(body);
+        switch (answer.state) {
+            case DataUploadAnswerState.Receiving:
+                this.#stored = Number(answer.offset);
+                return;
+            case DataUploadAnswerState.Ready:
+                this.#file = answer.file;
+                return;
+            case DataUploadAnswerState.ChooseTarget:
+                throw new DataUploadTargetRequired(this.#request.original, answer.target);
+            default: {
+                const unknown: never = answer;
+                throw new TypeError(`Unknown upload answer ${String(unknown)}`);
+            }
         }
     }
 
-    /** One renewal serves every part that found `expired` refused. */
-    async #renew(expired: DataUploadTransfer): Promise<void> {
-        if (this.#transfer !== expired) {
-            return;
+    /** The gateway's schema bounds every field; this adds what only the sender knows. */
+    #answer(body: unknown): DataUploadAnswer {
+        const { target, filename, byteLength }: DataUploadOriginal = this.#request.original;
+        if (
+            !dataUploadAnswer(body) ||
+            (body.state === DataUploadAnswerState.Receiving &&
+                BigInt(body.offset) > BigInt(byteLength)) ||
+            (body.state === DataUploadAnswerState.Ready &&
+                (body.file.filename !== filename ||
+                    body.file.byteLength !== byteLength ||
+                    ('context' in target &&
+                        body.file.context.sessionId !== target.context.sessionId)))
+        ) {
+            throw new TransportError(
+                TransportErrorCode.Protocol,
+                'The gateway answered the upload with something else',
+            );
         }
-        if (this.#renewal === null) {
-            this.#renewed += 1;
-            this.#renewal = this.#request.renew();
-        }
-        const renewal: Promise<DataUploadTransfer> = this.#renewal;
-        try {
-            const fresh: DataUploadTransfer = await renewal;
-            if (this.#transfer === expired) {
-                this.#transfer = DataUploadParts.#checked(fresh, this.#request.uploadId);
-            }
-        } finally {
-            if (this.#renewal === renewal) {
-                this.#renewal = null;
-            }
-        }
+        return body;
     }
 
     async #delay(milliseconds: number): Promise<void> {
@@ -240,31 +290,16 @@ export class DataUploadParts {
             : DataUploadParts.#backoff(attempt);
     }
 
-    static async #json(response: Response): Promise<unknown> {
-        const text: string = await response.text();
+    static #json(text: string): unknown {
         try {
             return JSON.parse(text);
         } catch {
-            /** A body that is not JSON, such as an edge proxy's error page, carries no receipt or wire error. */
+            /** A body that is not JSON, such as an edge proxy's error page, carries no answer. */
             return null;
         }
     }
 
     static #hasError(body: unknown): body is { readonly error: unknown } {
         return typeof body === 'object' && body !== null && 'error' in body;
-    }
-
-    /** The gateway's schema bounds every field; this adds what only the client knows. */
-    static #checked(transfer: DataUploadTransfer, uploadId: string): DataUploadTransfer {
-        if (
-            transfer.path !== `/v1/uploads/${uploadId}` ||
-            Number(transfer.partBytes) > DataUploadParts.#maximumPartBytes
-        ) {
-            throw new TransportError(
-                TransportErrorCode.Protocol,
-                'Gateway offered an invalid upload transfer',
-            );
-        }
-        return transfer;
     }
 }
