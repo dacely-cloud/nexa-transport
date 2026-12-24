@@ -94,10 +94,9 @@ alpha/luminance masks. External resources, SVG text, images and filters remain
 unsupported.
 
 The generated protocol includes the managed workspace file browser methods
-`workspace.files.list`, `workspace.files.read`, `workspace.files.start`,
-`workspace.files.chunk`, `workspace.files.finish`, `workspace.files.cancel`, and
-`workspace.files.mkdir`. Use their `Method.WorkspaceFiles*` constants with the
+`workspace.files.list`, `workspace.files.rename`, `workspace.files.remove`,
+`workspace.files.mkdir` and `workspace.files.download`. Use their `Method.WorkspaceFiles*` constants with the
 existing authenticated `NexaClient.call` API. Paths are relative to the account's
-managed workspace; `list` supplies the assignment token required by subsequent
-reads and writes. Reads and upload chunks are bounded at 1 MiB. Preserve file
-revisions across read slices and acknowledged byte positions across upload slices.
+managed workspace; `list` supplies the assignment token required by every later
+request. The bytes of a file go over HTTP: see `uploadWorkspaceFile`,
+`workspaceFileLink` and `readWorkspaceFile` in [the client guide](client.md).

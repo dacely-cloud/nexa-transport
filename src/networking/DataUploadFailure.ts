@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-import type { DataUploadDestination } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
+import type { DataUploadHead } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
 import type { DataUploadTarget } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
 
 /** What a file was sent as; sending the same again continues it. */
 export interface DataUploadOriginal {
-    readonly target: DataUploadDestination;
+    readonly target: DataUploadHead['target'];
     readonly requestId: string;
     readonly filename: string;
     readonly byteLength: string;

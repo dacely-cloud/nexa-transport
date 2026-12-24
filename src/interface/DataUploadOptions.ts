@@ -3,16 +3,8 @@
 
 import type { DataUploadDestination } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
 
-/** Where one file goes and how its sender follows it. */
-export interface DataUploadOptions {
-    /**
-     * An existing conversation at the destination last seen for it, or a new one.
-     *
-     * @remarks
-     * Files that name the same creation land in the same new conversation; the returned file's
-     * `context` names it.
-     */
-    readonly target: DataUploadDestination;
+/** How the sender of one file names and follows it. */
+export interface DataUploadProgressOptions {
     /**
      * The identity of this file.
      *
@@ -34,4 +26,16 @@ export interface DataUploadOptions {
      * never reported.
      */
     readonly onWaiting?: (waiting: boolean) => void;
+}
+
+/** Where one file of a conversation goes and how its sender follows it. */
+export interface DataUploadOptions extends DataUploadProgressOptions {
+    /**
+     * An existing conversation at the destination last seen for it, or a new one.
+     *
+     * @remarks
+     * Files that name the same creation land in the same new conversation; the returned file's
+     * `context` names it.
+     */
+    readonly target: DataUploadDestination;
 }
