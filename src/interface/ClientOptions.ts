@@ -19,6 +19,8 @@ export interface ClientIdentity {
     readonly workspace?: boolean;
     /** Overrides the hello's declaration that this client receives files the agent sends; see {@link ClientOptions.onAttachment}. */
     readonly acceptsAttachments?: boolean;
+    /** The version of an installed app, such as `0.1.63`. A gateway may refuse one that is too old. It grants nothing. */
+    readonly app?: string;
 }
 
 /** Browser and Node.js connection configuration. Credentials stay in memory. */
