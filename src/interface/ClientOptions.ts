@@ -59,7 +59,7 @@ export interface ClientOptions {
     readonly maxPendingRequests?: number;
     /** Maximum active streaming turns, including acknowledged turns; default 64. */
     readonly maxActiveStreams?: number;
-    /** Reconnect after established connections drop, with jittered exponential backoff up to 30 seconds. Default true. Initial connection failures still reject. */
+    /** Reconnect after established connections drop, within three seconds of each try for about a minute, then up to 30 seconds apart. Default true. Initial connection failures still reject. */
     readonly reconnect?: boolean;
     /** Cancels the initial connection attempt. */
     readonly signal?: AbortSignal;
