@@ -4,8 +4,9 @@
 import {
     DataUploadAnswerState,
     type DataUploadAnswer,
+    type DataUploadReady,
+    type DataUploadStored,
 } from 'nexa-protocol/analytics/ConversationUploadRequests.js';
-import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import { DataUploadFrame } from 'nexa-protocol/analytics/DataUploadFrame.js';
 import { DATA_UPLOAD } from 'nexa-protocol/analytics/DataUploadLimits.js';
 import { ErrorCode } from 'nexa-protocol/core/ErrorTypes.js';
@@ -15,6 +16,9 @@ import { DataUploadTargetRequired, type DataUploadOriginal } from './DataUploadF
 import type { DataUploadGrant, DataUploadPasses } from './DataUploadPasses.js';
 import type { DataUploadQueue } from './DataUploadQueue.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
+
+/** The answer that ends an upload: the file of a conversation, or a name in Files. */
+export type DataUploadEnd = DataUploadReady | DataUploadStored;
 
 /** One file to send. */
 export interface DataUploadPartsRequest {
@@ -44,7 +48,7 @@ interface PartLost {
 
 /**
  * Sends a file as `POST` requests that each carry its name, size, destination and some of its
- * bytes, and returns the stored file.
+ * bytes, and returns the answer to the one that completed it.
  *
  * @remarks
  * A file up to `DATA_UPLOAD.partBytes` is one request; a larger one is several, which differ only in
@@ -80,7 +84,7 @@ export class DataUploadParts {
     /** Requests on their way now, and whether the owner knows that the file waits. */
     #moving: number = 0;
     #waiting: boolean = false;
-    #file: ConversationDataFile | null = null;
+    #end: DataUploadEnd | null = null;
     /** The pass every request of this file uses, from the account it started under. */
     #grant: DataUploadGrant | null = null;
     #renewing: Promise<DataUploadGrant> | null = null;
@@ -98,16 +102,16 @@ export class DataUploadParts {
      *
      * @throws {DataUploadTargetRequired} When the person has to choose a destination first.
      */
-    public static async send(request: DataUploadPartsRequest): Promise<ConversationDataFile> {
+    public static async send(request: DataUploadPartsRequest): Promise<DataUploadEnd> {
         return await new DataUploadParts(request).#run();
     }
 
-    async #run(): Promise<ConversationDataFile> {
+    async #run(): Promise<DataUploadEnd> {
         const { size }: Blob = this.#request.source;
         for (let round: number = 1; ; round += 1) {
             await this.#round();
-            if (this.#file !== null) {
-                return this.#file;
+            if (this.#end !== null) {
+                return this.#end;
             }
             if (round >= DataUploadParts.#attempts) {
                 throw new TransportError(
@@ -152,7 +156,7 @@ export class DataUploadParts {
                 const start: number = this.#next;
                 const end: number = Math.min(start + DATA_UPLOAD.partBytes, size);
                 this.#next = end;
-                if (this.#file === null && (one || end > this.#stored)) {
+                if (this.#end === null && (one || end > this.#stored)) {
                     await this.#part(start, end);
                 }
                 this.#acknowledged += end - start;
@@ -354,7 +358,8 @@ export class DataUploadParts {
                 this.#stored = Number(answer.offset);
                 return;
             case DataUploadAnswerState.Ready:
-                this.#file = answer.file;
+            case DataUploadAnswerState.Stored:
+                this.#end = answer;
                 return;
             case DataUploadAnswerState.ChooseTarget:
                 throw new DataUploadTargetRequired(this.#request.original, answer.target);
@@ -370,6 +375,8 @@ export class DataUploadParts {
         const { target, filename, byteLength }: DataUploadOriginal = this.#request.original;
         if (
             !dataUploadAnswer(body) ||
+            (body.state !== DataUploadAnswerState.Receiving &&
+                'file' in target !== (body.state === DataUploadAnswerState.Stored)) ||
             (body.state === DataUploadAnswerState.Receiving &&
                 BigInt(body.offset) > BigInt(byteLength)) ||
             (body.state === DataUploadAnswerState.Ready &&

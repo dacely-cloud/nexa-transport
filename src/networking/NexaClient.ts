@@ -24,10 +24,29 @@ import type { SessionHistoryRecord } from 'nexa-protocol/gateway/HistoryTypes.js
 import { DataUploadClient } from './DataUploadClient.js';
 import { DataUploadPasses } from './DataUploadPasses.js';
 import { DataUploadQueue } from './DataUploadQueue.js';
-import type { DataUploadOptions } from '../interface/DataUploadOptions.js';
+import { WorkspaceFileDownloads } from './WorkspaceFileDownloads.js';
+import type {
+    DataUploadOptions,
+    DataUploadProgressOptions,
+} from '../interface/DataUploadOptions.js';
+import type {
+    WorkspaceFileLink,
+    WorkspaceFileReadOptions,
+} from '../interface/WorkspaceFileDownloadOptions.js';
+import type {
+    BrowserFilesTarget,
+    WorkspaceUploadPlace,
+} from 'nexa-protocol/workspace/BrowserFilesTypes.js';
 export { DataUploadFailure, DataUploadTargetRequired } from './DataUploadFailure.js';
 export type { DataUploadOriginal } from './DataUploadFailure.js';
-export type { DataUploadOptions } from '../interface/DataUploadOptions.js';
+export type {
+    DataUploadOptions,
+    DataUploadProgressOptions,
+} from '../interface/DataUploadOptions.js';
+export type {
+    WorkspaceFileLink,
+    WorkspaceFileReadOptions,
+} from '../interface/WorkspaceFileDownloadOptions.js';
 import { materializeError, rethrow } from './ErrorStack.js';
 import { BinaryChunks } from 'nexa-protocol/media/BinaryChunks.js';
 import { InboundCapacity } from './InboundCapacity.js';
@@ -502,6 +521,8 @@ export class NexaClient implements ClientConnection {
         new Set();
     readonly #uploadPasses: DataUploadPasses = new DataUploadPasses(this);
     readonly #uploadQueue: DataUploadQueue = new DataUploadQueue();
+    /** Files has turns of its own, so a file of a message never waits behind a folder. */
+    readonly #filesQueue: DataUploadQueue = new DataUploadQueue();
     readonly #attachmentProgress: Set<(progress: AttachmentProgress) => void> = new Set();
     readonly #events: Set<(event: GatewayEvent) => void> = new Set();
     readonly #closeListeners: Set<(error: Error) => void> = new Set();
@@ -1306,6 +1327,56 @@ export class NexaClient implements ClientConnection {
             filename,
             options,
         );
+    }
+    /**
+     * Stores a file in Files under a name that is still free, or unpacks a ZIP there.
+     *
+     * @throws {DataUploadFailure} When the file did not arrive.
+     */
+    public uploadWorkspaceFile(
+        source: Blob,
+        place: WorkspaceUploadPlace,
+        options: DataUploadProgressOptions,
+    ): Promise<void> {
+        return DataUploadClient.uploadWorkspaceFile(
+            this,
+            this.#uploadPasses,
+            this.#filesQueue,
+            source,
+            place,
+            options,
+        );
+    }
+    /**
+     * An address at which the browser downloads a file of Files by itself.
+     *
+     * @remarks
+     * It opens only with a cookie that the answer sets and no page can read. A browser may keep that
+     * cookie back; {@link workspaceFileLinkOpens} tells, and `workspace.files.download` tells how the
+     * download stands. The first use has to come within a minute.
+     */
+    public workspaceFileLink(
+        file: BrowserFilesTarget,
+        signal?: AbortSignal,
+    ): Promise<WorkspaceFileLink> {
+        return WorkspaceFileDownloads.link(this, this.#uploadPasses, file, signal);
+    }
+    /** Whether this browser can open the link; asking does not use it. */
+    public workspaceFileLinkOpens(link: WorkspaceFileLink, signal?: AbortSignal): Promise<boolean> {
+        return WorkspaceFileDownloads.opens(link, signal);
+    }
+    /**
+     * Reads a file of Files into memory, for a preview or a browser that opens no link.
+     *
+     * @remarks
+     * A broken line is continued where it broke while the file stays the same. The file may have at
+     * most `WORKSPACE_FILES.memoryBytes`.
+     */
+    public readWorkspaceFile(
+        file: BrowserFilesTarget,
+        options: WorkspaceFileReadOptions = {},
+    ): Promise<Blob> {
+        return WorkspaceFileDownloads.read(this, this.#uploadPasses, file, options);
     }
 
     /** Starts a bounded event stream, exposing tools, media, and native NCAP payloads. */
