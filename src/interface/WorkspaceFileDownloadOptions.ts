@@ -15,3 +15,16 @@ export interface WorkspaceFileReadOptions {
     readonly signal?: AbortSignal;
     readonly onProgress?: (receivedBytes: bigint, totalBytes: bigint) => void;
 }
+
+/**
+ * Takes the next bytes of a file, of which there are `total` in all.
+ *
+ * @remarks
+ * The next bytes come only after it answered, so a slow disk slows the line and fills no memory.
+ *
+ * @returns False when the caller needs no more of the file
+ */
+export type WorkspaceFileWriter = (
+    bytes: Uint8Array<ArrayBuffer>,
+    total: bigint,
+) => boolean | Promise<boolean>;
