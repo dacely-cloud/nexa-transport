@@ -35,4 +35,14 @@ export class ReconnectSchedule {
                   );
         return step * (0.5 + random * 0.5);
     }
+
+    /**
+     * The wait before the next ticket for a gateway that did not answer.
+     *
+     * @param taken - The tickets already taken without an answer, from 1
+     * @returns Milliseconds, doubling up to half a minute
+     */
+    public static unansweredMs(taken: number): number {
+        return Math.min(ReconnectSchedule.#slowMs, ReconnectSchedule.#firstMs * 2 ** taken);
+    }
 }
