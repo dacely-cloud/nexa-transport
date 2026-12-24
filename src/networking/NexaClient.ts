@@ -1282,7 +1282,7 @@ export class NexaClient implements ClientConnection {
      * work without it.
      */
     public async prepareUploads(): Promise<void> {
-        await this.#uploadPasses.get();
+        await Promise.all([this.#uploadPasses.get(), DataUploadClient.open(this)]);
     }
     /**
      * Stores a file where its conversation's files go.

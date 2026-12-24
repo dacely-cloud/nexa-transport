@@ -267,6 +267,7 @@ it('shares a prepared pass and replaces it before it expires', async (): Promise
         accept(response, { state: 'ready', file: storedFile(part.head) });
     peer.passMs = 30_000;
     await peer.client.prepareUploads();
+    expect(peer.opened).toBe(1);
     peer.passMs = 1_800_000;
     await Promise.all([upload(new Blob(['a'])), upload(new Blob(['b']))]);
     await upload(new Blob(['c']));
