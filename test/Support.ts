@@ -74,6 +74,8 @@ export class TestGateway {
     ): void => {
         response.writeHead(404).end();
     };
+    /** Decides about each new WebSocket connection; a refused one is answered with 503. */
+    public admits: () => boolean = (): boolean => true;
     /** Opens an ephemeral loopback port. */
     public constructor(greeting: HelloOk = hello) {
         this.#http = createServer((incoming: IncomingMessage, response: ServerResponse): void => {
@@ -93,7 +95,13 @@ export class TestGateway {
             });
         });
         this.#http.listen(0, '127.0.0.1');
-        this.#server = new WebSocketServer({ server: this.#http });
+        this.#server = new WebSocketServer({
+            server: this.#http,
+            verifyClient: (
+                _info: unknown,
+                decide: (admitted: boolean, status?: number) => void,
+            ): void => decide(this.admits(), 503),
+        });
         this.#server.on('connection', (socket: WebSocket, request: IncomingMessage): void => {
             this.upgradeUrls.push(request.url ?? '');
             socket.send(
@@ -151,11 +159,21 @@ export class TestGateway {
         }
         return `ws://127.0.0.1:${address.port}`;
     }
-    /** Releases every socket and the listener. */
-    public async close(): Promise<void> {
+    /** Sends one event to every connected client, as its next message. */
+    public broadcast(event: string, data: unknown): void {
+        for (const client of this.#server.clients) {
+            client.send(JSON.stringify({ event, seq: 2, data }));
+        }
+    }
+    /** Drops every connection as a network fault does; the listener stays. */
+    public disconnect(): void {
         for (const client of this.#server.clients) {
             client.terminate();
         }
+    }
+    /** Releases every socket and the listener. */
+    public async close(): Promise<void> {
+        this.disconnect();
         await new Promise<void>((resolve, reject): void => {
             this.#server.close((error?: Error): void => {
                 if (error !== undefined) {
