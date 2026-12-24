@@ -22,7 +22,7 @@ const options = {
     url,
     apiKey,
     reconnect: false,
-    client: { id: 'nerva-ui', version: 'test', platform: 'web', acceptsAttachments: true },
+    client: { id: 'nerva-ui', version: '1.2.0', platform: 'web', acceptsAttachments: true },
 };
 let client = await NexaClient.connect(options);
 try {
