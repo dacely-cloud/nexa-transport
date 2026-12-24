@@ -619,6 +619,7 @@ try {
 - **Done.** The promise resolves when the whole file is stored under its final name. `onProgress` counts bytes the gateway acknowledged. Send `uploadedSources` with the file's conversation; the returned path is only descriptive.
 - **Failure.** The message of `DataUploadFailure` is the reason. Calling again with the same `requestId`, target, name and size continues the file, or returns it when it is already stored.
 - **Removal.** Aborting `signal` stops the requests and withdraws the file.
+- **Many files.** Start as many as you like. A client has 16 requests on the way at a time and the others wait their turn without reading their file. `onWaiting(true)` says that a file waits, `onWaiting(false)` that it moves.
 - **Speed.** `client.prepareUploads()` gets the upload pass ahead of time, for example when the file picker opens. The pass is held in memory, lasts 30 minutes and is replaced by itself.
 
 Host uploads allow 1 GiB per file, managed ones 100 GiB. In Node, use a file-backed Blob to keep memory bounded. An upload makes no model call.

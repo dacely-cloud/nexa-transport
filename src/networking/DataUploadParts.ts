@@ -13,6 +13,7 @@ import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import { dataUploadAnswer, error as wireError } from 'nexa-protocol/schema/Validators.js';
 import { DataUploadTargetRequired, type DataUploadOriginal } from './DataUploadFailure.js';
 import type { DataUploadGrant, DataUploadPasses } from './DataUploadPasses.js';
+import type { DataUploadQueue } from './DataUploadQueue.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 
 /** One file to send. */
@@ -22,14 +23,23 @@ export interface DataUploadPartsRequest {
     readonly source: Blob;
     readonly original: DataUploadOriginal;
     readonly passes: DataUploadPasses;
+    /** Where this file's requests take turns with those of the client's other files. */
+    readonly queue: DataUploadQueue;
     readonly onProgress: (uploadedBytes: bigint) => void;
+    readonly onWaiting: (waiting: boolean) => void;
     readonly signal: AbortSignal | undefined;
 }
 
 /** What one HTTP request came back with. */
 interface PartReply {
+    readonly pass: string;
     readonly response: Response;
     readonly body: unknown;
+}
+
+/** A request that brought no answer. */
+interface PartLost {
+    readonly lost: unknown;
 }
 
 /**
@@ -48,8 +58,9 @@ interface PartReply {
  * Requests are positional, so a repeat rewrites the same bytes, and a repeat of the one that
  * completed the file is answered with the file. A refused pass is replaced once per request, and only
  * by one of the same account: a file that started under one account fails when another has signed in
- * by the time it needs a new pass, and never reaches that account's conversations. While
- * the account's other uploads take all its places, a request waits for one.
+ * by the time it needs a new pass, and never reaches that account's conversations. Requests
+ * take turns with those of the client's other files, and one that the gateway has no place for waits
+ * and is sent again, however often that happens.
  * Parts the gateway already holds from an earlier try are skipped once an answer says so. When every
  * part was acknowledged and none brought the file, the gateway lost some of the bytes, and the file
  * continues from the offset it named last. The first other failure stops every request.
@@ -65,6 +76,9 @@ export class DataUploadParts {
     /** The prefix the gateway named last as stored without a gap. */
     #stored: number = 0;
     #acknowledged: number = 0;
+    /** Requests on their way now, and whether the owner knows that the file waits. */
+    #moving: number = 0;
+    #waiting: boolean = false;
     #file: ConversationDataFile | null = null;
     /** The pass every request of this file uses, from the account it started under. */
     #grant: DataUploadGrant | null = null;
@@ -154,18 +168,19 @@ export class DataUploadParts {
         let attempt: number = 1;
         let waited: number = 0;
         for (;;) {
-            const pass: string = await this.#pass(refused);
-            this.#signal.throwIfAborted();
-            let reply: PartReply;
-            try {
-                reply = await this.#post(pass, start, end);
-            } catch (error: unknown) {
+            const reply: PartReply | PartLost = await this.#request.queue.run(
+                this.#signal,
+                (): void => this.#waits(),
+                (): Promise<PartReply | PartLost> => this.#exchange(refused, start, end),
+            );
+            if ('lost' in reply) {
+                const { lost }: PartLost = reply;
                 this.#signal.throwIfAborted();
                 if (attempt >= DataUploadParts.#attempts) {
                     throw new TransportError(
                         TransportErrorCode.Connection,
                         `The file could not reach the gateway: ${
-                            error instanceof Error ? error.message : String(error)
+                            lost instanceof Error ? lost.message : String(lost)
                         }`,
                     );
                 }
@@ -173,7 +188,7 @@ export class DataUploadParts {
                 attempt += 1;
                 continue;
             }
-            const { response, body }: PartReply = reply;
+            const { pass, response, body }: PartReply = reply;
             if (response.ok) {
                 this.#accept(body);
                 return;
@@ -186,6 +201,7 @@ export class DataUploadParts {
             }
             if (remote?.code === ErrorCode.RateLimit && remote.retryable) {
                 waited += 1;
+                this.#waits();
                 await this.#delay(DataUploadParts.#retryAfter(response, waited));
                 continue;
             }
@@ -204,6 +220,40 @@ export class DataUploadParts {
                 remote?.message ?? `The upload failed with HTTP ${String(response.status)}`,
                 remote,
             );
+        }
+    }
+
+    /** Nothing of the file moves until a place is free. */
+    #waits(): void {
+        if (this.#moving === 0 && !this.#waiting) {
+            this.#waiting = true;
+            this.#request.onWaiting(true);
+        }
+    }
+
+    /**
+     * One request with the pass that is good now; a file may have waited longer than one lasts.
+     *
+     * @throws When no pass is to be had, which sending again does not change.
+     */
+    async #exchange(
+        refused: string | undefined,
+        start: number,
+        end: number,
+    ): Promise<PartReply | PartLost> {
+        const pass: string = await this.#pass(refused);
+        this.#signal.throwIfAborted();
+        this.#moving += 1;
+        if (this.#waiting) {
+            this.#waiting = false;
+            this.#request.onWaiting(false);
+        }
+        try {
+            return await this.#post(pass, start, end);
+        } catch (error: unknown) {
+            return { lost: error };
+        } finally {
+            this.#moving -= 1;
         }
     }
 
@@ -249,7 +299,7 @@ export class DataUploadParts {
             redirect: 'error',
             signal: this.#signal,
         });
-        return { response, body: DataUploadParts.#json(await response.text()) };
+        return { pass, response, body: DataUploadParts.#json(await response.text()) };
     }
 
     #accept(body: unknown): void {
