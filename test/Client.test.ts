@@ -30,6 +30,24 @@ async function connect(): Promise<NexaClient> {
     return client;
 }
 describe('Nexa websocket lifetimes', (): void => {
+    it('says that a reload or a little patience helps when the gateway has another version, and sends nothing', async (): Promise<void> => {
+        gateway = new TestGateway({
+            ...hello,
+            features: {
+                ...hello.features,
+                methods: hello.features.methods.filter(
+                    (method: string): boolean => method !== Method.WorkspaceFilesMkdir,
+                ),
+            },
+        });
+        client = await NexaClient.connect({ url: await gateway.url(), requestTimeoutMs: 100 });
+        await expect(
+            client.call(Method.WorkspaceFilesMkdir, { path: 'a', assignment: 'a'.repeat(64) }),
+        ).rejects.toThrow('Reload the page or update the app.');
+        expect(gateway.requests.map((request: Request): string => request.method)).toEqual([
+            'connect',
+        ]);
+    });
     it('connects when an older gateway advertises the retired Maestro Activity methods', async (): Promise<void> => {
         const retiredMethods: readonly string[] = [
             'maestro.runs.list',
