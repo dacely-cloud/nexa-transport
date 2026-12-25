@@ -1040,7 +1040,8 @@ export class NexaClient implements ClientConnection {
         if (!this.hello.features.methods.includes(method)) {
             throw new TransportError(
                 TransportErrorCode.Protocol,
-                'Gateway does not advertise this method',
+                'This part of Nexa has just been updated. Reload the page or update the app. ' +
+                    'If that does not help, try again in a few minutes.',
             );
         }
         const pending: Promise<ResultOf<M>> = this.#call(method, params, options).catch(rethrow);
