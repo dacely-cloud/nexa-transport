@@ -11,6 +11,7 @@ import {
     type DataUploadFailure,
 } from '../src/networking/DataUploadFailure.js';
 import { DataUploadQueue } from '../src/networking/DataUploadQueue.js';
+import { hello } from './Support.js';
 import {
     accept,
     failedUpload,
@@ -46,6 +47,32 @@ function patterned(length: number): Uint8Array<ArrayBuffer> {
     }
     return bytes;
 }
+
+it('says that files are being updated while the gateway does not know their pass yet, and sends once it does', async (): Promise<void> => {
+    const known: readonly string[] = hello.features.methods;
+    const renewed: UploadPeer = await UploadPeer.signingInAs(
+        ['person', 'person'],
+        undefined,
+        (sign: number): readonly string[] =>
+            sign > 0 ? known : known.filter((name: string): boolean => name !== 'data.upload.pass'),
+    );
+    try {
+        renewed.answer = (part: SentPart, response: ServerResponse): void =>
+            accept(response, { state: 'ready', file: storedFile(part.head) });
+        const send: () => Promise<ConversationDataFile> = (): Promise<ConversationDataFile> =>
+            renewed.client.uploadData(new Blob(['hello']), 'a.txt', {
+                target: intoChat,
+                requestId: 'original',
+            });
+        const failure: DataUploadFailure = await failedUpload(send());
+        expect(failure.message).toBe('Files are being updated. Try again in a few minutes.');
+        expect(renewed.parts).toEqual([]);
+        await renewed.signInAgain();
+        expect((await send()).state).toBe('complete');
+    } finally {
+        await renewed.close();
+    }
+});
 
 it('sends a small file as one request without a header of its own', async (): Promise<void> => {
     peer.answer = (part: SentPart, response: ServerResponse): void =>
