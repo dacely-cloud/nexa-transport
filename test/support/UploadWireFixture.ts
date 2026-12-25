@@ -93,6 +93,9 @@ export class UploadPeer {
         accounts: readonly string[],
         /** What a sign-in waits for, as while the gateway restarts. */
         away: () => Promise<undefined> = (): Promise<undefined> => Promise.resolve(undefined),
+        /** The methods the gateway of the given sign-in, counted from zero, says it knows. */
+        methods: (sign: number) => readonly string[] = (): readonly string[] =>
+            hello.features.methods,
     ): Promise<UploadPeer> {
         const gateway: TestGateway = new TestGateway();
         let next: number = 0;
@@ -104,8 +107,12 @@ export class UploadPeer {
                 tokenProvider: async (): Promise<string> => {
                     await away();
                     const principalId: string = accounts[next] ?? 'nobody';
+                    gateway.greeting = {
+                        ...hello,
+                        features: { ...hello.features, methods: methods(next) },
+                        auth: { ...hello.auth, principalId },
+                    };
                     next += 1;
-                    gateway.greeting = { ...hello, auth: { ...hello.auth, principalId } };
                     return 'ticket-' + principalId;
                 },
             }),

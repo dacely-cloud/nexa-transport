@@ -5,6 +5,7 @@ import type { DataUploadPass } from 'nexa-protocol/analytics/ConversationUploadR
 import { Method } from 'nexa-protocol/gateway/Method.js';
 import type { HelloOk } from 'nexa-protocol/gateway/ProtocolTypes.js';
 import type { ClientConnection } from './ClientConnection.js';
+import { TransportError, TransportErrorCode } from './TransportError.js';
 
 /** A pass with the account whose connection it was issued on. */
 export interface DataUploadGrant {
@@ -107,7 +108,19 @@ export class DataUploadPasses {
         }
     }
 
+    /**
+     * Asks for a pass.
+     *
+     * @throws {TransportError} In words for the person when the gateway does not know passes yet,
+     * as in the minutes in which the website is newer than its gateway.
+     */
     async #ask(hello: HelloOk): Promise<DataUploadGrant> {
+        if (!hello.features.methods.includes(Method.DataUploadPass)) {
+            throw new TransportError(
+                TransportErrorCode.Protocol,
+                'Files are being updated. Try again in a few minutes.',
+            );
+        }
         const { pass, expiresAtMs }: DataUploadPass = await this.#connection.call(
             Method.DataUploadPass,
             {},
