@@ -1,4 +1,3 @@
-import { BinaryChunks } from 'nexa-protocol/media/BinaryChunks.js';
 import type { ReceivedAttachment } from 'nexa-protocol/media/BinaryMedia.js';
 export { MeshoptDecoder } from 'meshoptimizer/decoder';
 import type { InboundAttachment } from 'nexa-protocol/gateway/AttachmentTypes.js';
@@ -27,12 +26,15 @@ export interface VoiceNote {
 
 /** Creates protocol media blocks and decodes rich native payloads without platform imports. */
 export class NexaMedia {
+    /** The largest file in a request. It is held as base64, and a V8 string ends at 384 MiB of file. */
+    public static readonly MAX_UPLOAD_BYTES: number = 300 * 1024 * 1024;
+
     /** Creates a 3D upload using the gateway's file carrier; bytes determine the stored asset kind. */
     public static async model3d(
         blob: Blob,
         title: string | undefined = NexaMedia.#filename(blob),
     ): Promise<InboundAttachment> {
-        if (blob.size === 0 || blob.size > BinaryChunks.MAX_FILE_BYTES) {
+        if (blob.size === 0 || blob.size > NexaMedia.MAX_UPLOAD_BYTES) {
             throw new RangeError('3D media must be between 1 byte and 300 MiB');
         }
         const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -311,7 +313,7 @@ export class NexaMedia {
     }
 
     static async #source(blob: Blob, mediaType: string = blob.type): Promise<BinarySource> {
-        if (blob.size === 0 || blob.size > BinaryChunks.MAX_FILE_BYTES) {
+        if (blob.size === 0 || blob.size > NexaMedia.MAX_UPLOAD_BYTES) {
             throw new RangeError('Inline media must be between 1 byte and 300 MiB');
         }
         if (mediaType.length === 0) {

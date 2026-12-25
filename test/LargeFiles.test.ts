@@ -20,7 +20,7 @@ afterEach(async (): Promise<void> => {
 });
 
 it.each([false, true])(
-    'receives complete video bytes up to 300 MiB independently of JSON limits (chunked=%s)',
+    'receives complete video bytes up to 512 MiB independently of JSON limits (chunked=%s)',
     async (chunked: boolean): Promise<void> => {
         const greeting: HelloOk = {
             ...hello,
@@ -94,7 +94,7 @@ it.each([false, true])(
 it('uploads an exact-limit 300 MiB video through bounded binary chunks', async (): Promise<void> => {
     gateway = new TestGateway({ ...hello, features: { ...hello.features, binaryMedia: true } });
     client = await NexaClient.connect({ url: await gateway.url(), requestTimeoutMs: 20_000 });
-    const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(BinaryChunks.MAX_FILE_BYTES);
+    const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(NexaMedia.MAX_UPLOAD_BYTES);
     bytes[0] = 19;
     bytes[bytes.length - 1] = 249;
     const attachment: InboundAttachment = await NexaMedia.video(
