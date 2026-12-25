@@ -1,3 +1,4 @@
+import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { AddressInfo } from 'node:net';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -62,6 +63,8 @@ export class TestGateway {
     public readonly upgradeUrls: string[] = [];
     /** Handler used after the connect handshake. */
     public handler: (socket: WebSocket, request: Request) => void = (): void => {};
+    /** Refuses the connect handshake with this answer. */
+    public refusal: WireError | undefined;
     /** Captured plain HTTP requests in arrival order. */
     public readonly httpRequests: HttpRequest[] = [];
     /** Answers a plain HTTP request once its whole body arrived. */
@@ -71,6 +74,8 @@ export class TestGateway {
     ): void => {
         response.writeHead(404).end();
     };
+    /** Decides about each new WebSocket connection; a refused one is answered with 503. */
+    public admits: () => boolean = (): boolean => true;
     /** Opens an ephemeral loopback port; each handshake is answered with the greeting set then. */
     public constructor(public greeting: HelloOk = hello) {
         this.#http = createServer((incoming: IncomingMessage, response: ServerResponse): void => {
@@ -90,7 +95,13 @@ export class TestGateway {
             });
         });
         this.#http.listen(0, '127.0.0.1');
-        this.#server = new WebSocketServer({ server: this.#http });
+        this.#server = new WebSocketServer({
+            server: this.#http,
+            verifyClient: (
+                _info: unknown,
+                decide: (admitted: boolean, status?: number) => void,
+            ): void => decide(this.admits(), 503),
+        });
         this.#server.on('connection', (socket: WebSocket, request: IncomingMessage): void => {
             this.upgradeUrls.push(request.url ?? '');
             socket.send(
@@ -123,7 +134,11 @@ export class TestGateway {
                         return;
                     }
                     socket.send(
-                        JSON.stringify({ id: request.id, ok: true, result: this.greeting }),
+                        JSON.stringify(
+                            this.refusal === undefined
+                                ? { id: request.id, ok: true, result: this.greeting }
+                                : { id: request.id, ok: false, error: this.refusal },
+                        ),
                     );
                 } else {
                     this.handler(socket, request);
@@ -143,6 +158,12 @@ export class TestGateway {
             throw new Error('Missing test address');
         }
         return `ws://127.0.0.1:${address.port}`;
+    }
+    /** Sends one event to every connected client, as its next message. */
+    public broadcast(event: string, data: unknown): void {
+        for (const client of this.#server.clients) {
+            client.send(JSON.stringify({ event, seq: 2, data }));
+        }
     }
     /** Drops every connection as a network fault does; the listener stays. */
     public disconnect(): void {

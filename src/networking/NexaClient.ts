@@ -92,6 +92,7 @@ import type { JsonValue } from 'nexa-protocol/json/JsonValue.js';
 import { methodValidators } from 'nexa-protocol/schema/MethodValidators.js';
 import * as validators from 'nexa-protocol/schema/Validators.js';
 import { PendingRequests } from './PendingRequests.js';
+import { ReconnectSchedule } from './ReconnectSchedule.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 import { SessionFilePager } from './SessionFilePager.js';
 import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js';
@@ -2010,12 +2011,11 @@ export class NexaClient implements ClientConnection {
             return;
         }
         this.#attempt += 1;
-        const delay: number = Math.min(30_000, 500 * 2 ** Math.min(this.#attempt - 1, 6));
         this.#retryTimer = setTimeout(
             (): void => {
                 this.resumeReconnect();
             },
-            delay * (0.5 + Math.random() * 0.5),
+            ReconnectSchedule.delayMs(this.#attempt, Math.random()),
         );
     }
     /**

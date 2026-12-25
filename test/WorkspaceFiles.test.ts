@@ -170,7 +170,16 @@ it('leaves a file that is too large for memory to the browser', async (): Promis
 });
 
 it('hands a file over at the pace of the writer, across a broken line, and stops when it is told to', async (): Promise<void> => {
-    serve([bytes(0, 200_000), bytes(200_000), bytes(), bytes()]);
+    serve([
+        bytes(0, 200_000),
+        (response: ServerResponse): void => {
+            const offset: number = Number(asked[1]?.resume?.offset);
+            expect(offset).toBe(Buffer.concat(pieces).byteLength);
+            bytes(offset)(response);
+        },
+        bytes(),
+        bytes(),
+    ]);
     const pieces: Buffer[] = [];
     let writing: number = 0;
     await peer.client.copyWorkspaceFile(

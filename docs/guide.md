@@ -118,7 +118,7 @@ if (selected !== undefined) {
 
 `SessionsMessages` can contain text, reasoning, tool calls/results, and media blocks. `SessionsList` exposes saved metadata such as title, timestamps, participants, usage, and optional recovery/open-turn state. An open flag describes saved state; use task queries/events to inspect current activity. `SessionsDelete({ id })` deletes the selected session and requires write authority. Queries and deletion are subject to user ownership rules.
 
-After an established connection drops, the SDK reconnects with jittered exponential backoff and restores successful session subscriptions. Register `onReconnect` to refresh history and running tasks. In-flight calls and streams reject; mutations are never replayed. Set `reconnect: false` to disable this. `close()` permanently stops retries. After a full page reload, create a client and call `resumeSession` with your saved session key.
+After an established connection drops, the SDK tries again at most three seconds apart for about a minute, then up to 30 seconds apart, each wait shortened at random, and restores successful session subscriptions. Register `onReconnect` to refresh history and running tasks. In-flight calls and streams reject; mutations are never replayed. Set `reconnect: false` to disable this. `close()` permanently stops retries. After a full page reload, create a client and call `resumeSession` with your saved session key.
 
 ## Streaming and running work
 

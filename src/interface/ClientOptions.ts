@@ -31,7 +31,7 @@ export interface ClientOptions {
     readonly url: string;
     /** Nexa token, or a previously provisioned device token. */
     readonly apiKey?: string;
-    /** Obtains a fresh single-use token for every socket, including reconnects. Mutually exclusive with other credentials. */
+    /** Obtains a fresh single-use token for every socket, including reconnects. Mutually exclusive with other credentials. A lost connection is tried again after any failure here except a TransportError that is Remote and not retryable, which says that the account was refused. */
     readonly tokenProvider?: () => Promise<string>;
     /** Stable device id for paired-device authentication. */
     readonly deviceId?: string;
@@ -59,7 +59,7 @@ export interface ClientOptions {
     readonly maxPendingRequests?: number;
     /** Maximum active streaming turns, including acknowledged turns; default 64. */
     readonly maxActiveStreams?: number;
-    /** Reconnect after established connections drop, with jittered exponential backoff up to 30 seconds. Default true. Initial connection failures still reject. */
+    /** Reconnect after established connections drop, within three seconds of each try for about a minute, then up to 30 seconds apart. Default true. Initial connection failures still reject. */
     readonly reconnect?: boolean;
     /** Cancels the initial connection attempt. */
     readonly signal?: AbortSignal;
