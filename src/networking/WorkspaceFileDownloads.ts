@@ -209,6 +209,8 @@ export class WorkspaceFileDownloads {
             if (step.done) {
                 break;
             }
+            /** The writer may hand the buffer on, which leaves an empty one here. */
+            const { byteLength }: Uint8Array = step.value;
             let more: boolean = false;
             try {
                 more = await write(step.value, BigInt(total));
@@ -220,7 +222,7 @@ export class WorkspaceFileDownloads {
             if (!more) {
                 return false;
             }
-            copied.received += step.value.byteLength;
+            copied.received += byteLength;
             onProgress?.(BigInt(copied.received), BigInt(total));
         }
         return copied.received === total

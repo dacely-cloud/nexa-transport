@@ -189,6 +189,8 @@ it('hands a file over at the pace of the writer, across a broken line, and stops
             expect(total).toBe(BigInt(whole.byteLength));
             await new Promise<void>((resolve: () => void): void => void setTimeout(resolve, 5));
             pieces.push(Buffer.from(piece));
+            /** A writer may give the buffer to a worker, which empties it here. */
+            structuredClone(piece.buffer, { transfer: [piece.buffer] });
             writing--;
             return true;
         },
