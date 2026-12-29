@@ -34,7 +34,14 @@ const descriptor: ConversationShareDescriptor = {
     ],
 };
 
-const owned: ConversationOwnedShare = { target, descriptor, token: 'A'.repeat(43) };
+const next: string = `${String(1_765_000_000_000)}.${'a'.repeat(64)}`;
+const owned: ConversationOwnedShare = {
+    target,
+    title: 'Trip planning',
+    sharedAt: 1_765_000_360_000,
+    files: 300,
+    token: 'A'.repeat(43),
+};
 
 it('validates owner requests and the public conversation descriptor', (): void => {
     const get: MethodValidation = methodValidators[Method.SessionsShareGet];
@@ -67,7 +74,9 @@ it('validates the owner list without accepting a caller-selected principal', ():
     );
     expect(list.params({})).toBe(true);
     expect(list.params({ principalId: 'another-owner' })).toBe(false);
-    expect(list.result({ shares: maximum })).toBe(true);
+    expect(list.params({ after: next })).toBe(true);
+    expect(list.params({ after: 'elsewhere' })).toBe(false);
+    expect(list.result({ shares: maximum, next })).toBe(true);
     expect(list.result({ shares: [...maximum, owned] })).toBe(false);
     expect(list.result({ shares: [{ ...owned, token: '.'.repeat(43) }] })).toBe(false);
     expect(list.result({ shares: [{ ...owned, ownerId: 'owner' }] })).toBe(false);
@@ -85,7 +94,9 @@ it('reads, shares, updates, rotates, lists and revokes through the authenticated
     let client: NexaClient | undefined;
     gateway.handler = (socket: WebSocket, request: Request): void => {
         if (request.method === 'sessions.share.list') {
-            socket.send(JSON.stringify({ id: request.id, ok: true, result: { shares: [owned] } }));
+            socket.send(
+                JSON.stringify({ id: request.id, ok: true, result: { shares: [owned], next } }),
+            );
             return;
         }
         if (request.method === 'sessions.share.set') {
@@ -120,7 +131,10 @@ it('reads, shares, updates, rotates, lists and revokes through the authenticated
             token: rotated,
             sharedAt: 20,
         });
-        await expect(client.listConversationShares()).resolves.toEqual([owned]);
+        await expect(client.listConversationShares()).resolves.toEqual({
+            shares: [owned],
+            next,
+        });
         expect(
             await client.setConversationShare({
                 ...target,

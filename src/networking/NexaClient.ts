@@ -76,18 +76,17 @@ import { GatewayVersion } from 'nexa-protocol/gateway/GatewayVersion.js';
 import type { SessionFileListParams } from 'nexa-protocol/gateway/interface/SessionFileListParams.js';
 import type { SessionFilePage } from 'nexa-protocol/gateway/interface/SessionFilePage.js';
 import type {
-    ArtifactOwnedShare,
     ArtifactShareListResult,
     ArtifactShareSetParams,
     ArtifactShareStatus,
     ArtifactShareTarget,
     ArtifactSnapshotPublication,
     ArtifactSnapshotSource,
+    ShareListParams,
 } from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
 export { ArtifactShareVisibility } from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
 export { ArtifactSnapshotIdentity } from 'nexa-protocol/artifacts/ArtifactSnapshotIdentity.js';
 import type {
-    ConversationOwnedShare,
     ConversationShareListResult,
     ConversationShareSetParams,
     ConversationShareStatus,
@@ -96,17 +95,20 @@ import type {
 export type {
     ConversationOwnedShare,
     ConversationShareDescriptor,
+    ConversationShareListResult,
     ConversationShareSetParams,
     ConversationShareStatus,
     ConversationShareTarget,
 } from 'nexa-protocol/session/ConversationShareTypes.js';
 export type {
     ArtifactOwnedShare,
+    ArtifactShareListResult,
     ArtifactShareSetParams,
     ArtifactShareStatus,
     ArtifactShareTarget,
     ArtifactSnapshotPublication,
     ArtifactSnapshotSource,
+    ShareListParams,
 } from 'nexa-protocol/artifacts/ArtifactShareTypes.js';
 import { RedTeamClient, type RedTeamRequestMap } from '../redteam/RedTeamClient.js';
 import {
@@ -326,16 +328,16 @@ export class NexaClient implements ClientConnection {
         );
     }
 
-    /** Lists active public links for the authenticated owner. */
-    public async listArtifactShares(
+    /**
+     * Lists one page of the authenticated owner's active public links, newest first.
+     *
+     * @param page - `after` is `next` of the page before; empty for the first page
+     */
+    public listArtifactShares(
+        page: ShareListParams = {},
         options: CallOptions = {},
-    ): Promise<readonly ArtifactOwnedShare[]> {
-        const result: ArtifactShareListResult = await this.call(
-            Method.ArtifactsShareList,
-            {},
-            options,
-        );
-        return result.shares;
+    ): Promise<ArtifactShareListResult> {
+        return this.call(Method.ArtifactsShareList, page, options);
     }
 
     /** Reads the sharing setting and any current link token for one owned revision. */
@@ -375,16 +377,16 @@ export class NexaClient implements ClientConnection {
         );
     }
 
-    /** Lists the authenticated owner's active conversation links. */
-    public async listConversationShares(
+    /**
+     * Lists one page of the authenticated owner's active conversation links, newest first.
+     *
+     * @param page - `after` is `next` of the page before; empty for the first page
+     */
+    public listConversationShares(
+        page: ShareListParams = {},
         options: CallOptions = {},
-    ): Promise<readonly ConversationOwnedShare[]> {
-        const result: ConversationShareListResult = await this.call(
-            Method.SessionsShareList,
-            {},
-            options,
-        );
-        return result.shares;
+    ): Promise<ConversationShareListResult> {
+        return this.call(Method.SessionsShareList, page, options);
     }
 
     /** Reads the sharing setting and any current link token of one owned conversation. */
