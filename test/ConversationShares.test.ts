@@ -24,14 +24,7 @@ const descriptor: ConversationShareDescriptor = {
     createdAt: 1_765_000_000_000,
     sharedAt: 1_765_000_360_000,
     byteLength: 4_096,
-    files: [
-        {
-            id: '51d6879f-0e84-4adb-9af6-2dcaf40bdb01',
-            filename: 'route.png',
-            mimeType: 'image/png',
-            byteLength: 214,
-        },
-    ],
+    files: 1,
 };
 
 const next: string = `${String(1_765_000_000_000)}.${'a'.repeat(64)}`;
