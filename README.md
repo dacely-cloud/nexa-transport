@@ -185,8 +185,9 @@ access, or use `rotateArtifactShare` to replace the token while keeping the
 artifact link-visible.
 
 On gateways advertising `supportsArtifactShareList`, `listArtifactShares()`
-returns the authenticated owner's active links with their private targets and
-public descriptors.
+returns a page of the authenticated owner's active links, newest first, with
+their private targets and public descriptors. While the page has `next`, pass it
+as `after` to read the following one.
 
 ## Conversation sharing
 
@@ -200,8 +201,10 @@ that capture; messages sent later are not included until the owner calls
 `updateConversationShare`, which keeps the same token. Pass the token as the
 `conversation` query parameter on the site's `/share` page. Set
 `visibility: 'private'` to revoke access, or use `rotateConversationShare` to
-replace the token. `listConversationShares()` returns the authenticated owner's
-active links with their private targets and public descriptors.
+replace the token. `listConversationShares()` returns a page of the
+authenticated owner's active links, newest first, with their private targets,
+titles, capture times and numbers of files. While the page has `next`, pass it as
+`after` to read the following one.
 
 ## Streaming
 
@@ -483,7 +486,7 @@ For voice, `client.startVoice()` returns the call ID, sample rate, and frame siz
 | `maxPendingRequests` | 64               |
 | `maxActiveStreams`   | 64               |
 | `maxMessageBytes`    | 16 MiB           |
-| `maxInboundBytes`    | 1026 MiB          |
+| `maxInboundBytes`    | 1026 MiB         |
 | `turnTimeoutMs`      | 1 hour           |
 | `maxBufferedEvents`  | 256 per stream   |
 | `maxBufferedBytes`   | 8 MiB per stream |
