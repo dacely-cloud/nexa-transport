@@ -16,10 +16,16 @@ export interface DataUploadPartsRequest {
     /** Bytes the gateway already holds from the start of the file. */
     readonly offset: number;
     readonly transfer: DataUploadTransfer;
-    /** Starts the same upload again for a fresh capability after the current one expired. */
-    readonly renew: () => Promise<DataUploadTransfer>;
     readonly onProgress: (uploadedBytes: bigint) => void;
     readonly signal: AbortSignal | undefined;
+}
+
+/** Expiry ends this set of parts. Only a fresh admission can supply the next offset and transfer. */
+export class DataUploadExpired extends TransportError {
+    /** Preserve the gateway's error when it explained the expired capability. */
+    public constructor(remote: WireError | undefined) {
+        super(TransportErrorCode.Remote, 'The upload transfer has expired', remote);
+    }
 }
 
 /**
@@ -34,22 +40,19 @@ export interface DataUploadPartsRequest {
  * gateway answered with a timeout, overload or server status and no gateway error (an edge such as
  * Cloudflare answers 520-530 when the origin connection broke). Parts are positional, so a repeat
  * rewrites the same bytes, and a repeat of a part that already completed the upload answers with its
- * outcome. An expired capability is renewed once for all parts in flight. The first other failure
- * stops every part.
+ * outcome. A published file makes outstanding replies unnecessary. If the final part was accepted
+ * but its reply stream broke, observe the original immediately without uploading those bytes again.
  */
 export class DataUploadParts {
     static readonly #maximumPartBytes: number = 64 * 1024 * 1024;
     static readonly #attempts: number = 5;
-    static readonly #renewals: number = 3;
     static readonly #maximumDelayMs: number = 30_000;
     readonly #request: DataUploadPartsRequest;
     readonly #partBytes: number;
     readonly #parallel: number;
     readonly #stop: AbortController = new AbortController();
     readonly #signal: AbortSignal;
-    #transfer: DataUploadTransfer;
-    #renewal: Promise<DataUploadTransfer> | null = null;
-    #renewed: number = 0;
+    readonly #transfer: DataUploadTransfer;
     #next: number;
     #acknowledged: number;
     #file: ConversationDataFile | null = null;
@@ -81,15 +84,12 @@ export class DataUploadParts {
         for (let index: number = 0; index < Math.min(this.#parallel, parts); index += 1) {
             workers.push(this.#work());
         }
-        const settled: PromiseSettledResult<void>[] = await Promise.allSettled(workers);
-        const failed: PromiseRejectedResult | undefined = settled.find(
-            (result: PromiseSettledResult<void>): result is PromiseRejectedResult =>
-                result.status === 'rejected',
-        );
-        if (failed !== undefined) {
-            throw this.#request.signal?.aborted === true
-                ? this.#request.signal.reason
-                : failed.reason;
+        await Promise.allSettled(workers);
+        this.#request.signal?.throwIfAborted();
+        if (this.#file === null) {
+            this.#stop.signal.throwIfAborted();
+        } else {
+            this.#request.onProgress(BigInt(length));
         }
         return this.#file;
     }
@@ -103,6 +103,9 @@ export class DataUploadParts {
                 const end: number = Math.min(start + this.#partBytes, length);
                 this.#next = end;
                 await this.#part(start, end);
+                if (this.#stop.signal.aborted) {
+                    return;
+                }
                 this.#acknowledged += end - start;
                 this.#request.onProgress(BigInt(this.#acknowledged));
             }
@@ -113,49 +116,53 @@ export class DataUploadParts {
     }
 
     async #part(start: number, end: number): Promise<void> {
+        const transfer: DataUploadTransfer = this.#transfer;
+        const bytes: Blob = this.#request.source.slice(start, end);
         for (let attempt: number = 1; ; attempt += 1) {
-            const transfer: DataUploadTransfer = this.#transfer;
-            let response: Response;
+            let response: Response | undefined;
+            let body: unknown;
             try {
                 response = await fetch(
                     `${this.#request.origin}${transfer.path}/${String(start)}?c=${transfer.capability}`,
                     {
                         method: 'POST',
-                        body: this.#request.source.slice(start, end),
+                        body: bytes,
                         credentials: 'omit',
                         redirect: 'error',
                         signal: this.#signal,
                     },
                 );
-            } catch (error: unknown) {
+                body = await DataUploadParts.#json(response);
+            } catch {
                 this.#signal.throwIfAborted();
-                if (attempt >= DataUploadParts.#attempts) {
+                if (
+                    attempt >= DataUploadParts.#attempts ||
+                    (response?.ok === true &&
+                        this.#acknowledged + bytes.size === this.#request.source.size)
+                ) {
                     throw new TransportError(
                         TransportErrorCode.Connection,
-                        `Upload part at byte ${String(start)} could not reach the gateway: ${
-                            error instanceof Error ? error.message : String(error)
-                        }`,
+                        `Upload part at byte ${String(start)} did not receive a complete reply`,
                     );
                 }
                 await this.#delay(DataUploadParts.#backoff(attempt));
                 continue;
             }
-            const body: unknown = await DataUploadParts.#json(response);
+            this.#signal.throwIfAborted();
             if (response.ok) {
                 this.#accept(body, end);
                 return;
             }
             const remote: WireError | undefined =
                 DataUploadParts.#hasError(body) && wireError(body.error) ? body.error : undefined;
-            if (response.status === 401 && this.#renewed < DataUploadParts.#renewals) {
-                await this.#renew(transfer);
-                continue;
+            if (response.status === 401 && (remote === undefined || remote.code === 'auth')) {
+                throw new DataUploadExpired(remote);
             }
             if (
                 attempt < DataUploadParts.#attempts &&
-                (remote?.retryable === true ||
-                    [429, 502, 503, 504].includes(response.status) ||
-                    (remote === undefined && DataUploadParts.#transient(response.status)))
+                (remote === undefined
+                    ? DataUploadParts.#transient(response.status)
+                    : remote.retryable && remote.code !== 'delivery-unconfirmed')
             ) {
                 await this.#delay(DataUploadParts.#retryAfter(response, attempt));
                 continue;
@@ -173,7 +180,9 @@ export class DataUploadParts {
             !dataUploadPartReceipt(body) ||
             body.id !== this.#request.uploadId ||
             BigInt(body.offset) > BigInt(this.#request.source.size) ||
-            (body.file !== undefined && body.file.id !== this.#request.uploadId)
+            (body.file !== undefined &&
+                (body.file.id !== this.#request.uploadId ||
+                    body.offset !== String(this.#request.source.size)))
         ) {
             throw new TransportError(
                 TransportErrorCode.Protocol,
@@ -182,28 +191,7 @@ export class DataUploadParts {
         }
         if (body.file !== undefined) {
             this.#file = body.file;
-        }
-    }
-
-    /** One renewal serves every part that found `expired` refused. */
-    async #renew(expired: DataUploadTransfer): Promise<void> {
-        if (this.#transfer !== expired) {
-            return;
-        }
-        if (this.#renewal === null) {
-            this.#renewed += 1;
-            this.#renewal = this.#request.renew();
-        }
-        const renewal: Promise<DataUploadTransfer> = this.#renewal;
-        try {
-            const fresh: DataUploadTransfer = await renewal;
-            if (this.#transfer === expired) {
-                this.#transfer = DataUploadParts.#checked(fresh, this.#request.uploadId);
-            }
-        } finally {
-            if (this.#renewal === renewal) {
-                this.#renewal = null;
-            }
+            this.#stop.abort();
         }
     }
 
@@ -235,17 +223,26 @@ export class DataUploadParts {
 
     static #retryAfter(response: Response, attempt: number): number {
         const header: string | null = response.headers.get('retry-after');
-        return header !== null && /^[0-9]{1,5}$/u.test(header)
-            ? Math.min(Number(header) * 1000, DataUploadParts.#maximumDelayMs)
-            : DataUploadParts.#backoff(attempt);
+        if (header === null || header.length === 0 || header.length > 5) {
+            return DataUploadParts.#backoff(attempt);
+        }
+        for (const digit of header) {
+            if (digit < '0' || digit > '9') {
+                return DataUploadParts.#backoff(attempt);
+            }
+        }
+        return Math.min(Number(header) * 1000, DataUploadParts.#maximumDelayMs);
     }
 
+    /** An incomplete success body loses the receipt. An HTML proxy error still has a useful HTTP status. */
     static async #json(response: Response): Promise<unknown> {
         const text: string = await response.text();
         try {
             return JSON.parse(text);
-        } catch {
-            /** A body that is not JSON, such as an edge proxy's error page, carries no receipt or wire error. */
+        } catch (error: unknown) {
+            if (response.ok) {
+                throw error;
+            }
             return null;
         }
     }

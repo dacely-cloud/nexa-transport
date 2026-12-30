@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Dacely <business@dacely.com>
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
 import type { DataUploadContext } from 'nexa-protocol/analytics/DataUploadTargetTypes.js';
+import { TransportError } from './TransportError.js';
 
 /** A proved cancellation differs from an unconfirmed transfer or publication. */
 export const DataUploadFailureState = { Canceled: 'canceled', Unconfirmed: 'unconfirmed' } as const;
@@ -24,9 +28,32 @@ export class DataUploadFailure extends Error {
         super(
             state === DataUploadFailureState.Canceled
                 ? 'This file upload was canceled. Select the file again to start a new upload.'
-                : 'File upload did not finish. Retain its original request and upload ID for recovery; its delivery or cleanup may be unconfirmed.',
+                : DataUploadFailure.#message(cause),
             { cause },
         );
         this.name = 'DataUploadFailure';
+    }
+
+    /** Expose the operation's failure category without including credentials or untrusted remote messages. */
+    static #message(cause: unknown): string {
+        if (cause instanceof TransportError) {
+            switch (cause.remote?.code ?? cause.code) {
+                case 'delivery-unconfirmed':
+                    return 'The destination has not confirmed saving the file. Check the original upload before retrying.';
+                case 'connection':
+                case 'closed':
+                case 'network':
+                    return 'The connection was interrupted. Reconnect to resume the original upload.';
+                case 'timeout':
+                    return 'The upload timed out. Check the original upload for a saved file.';
+                case 'forbidden':
+                case 'denied':
+                case 'auth':
+                    return 'The destination refused access. Check your account and workspace permissions.';
+                case 'protocol':
+                    return 'The gateway returned an invalid upload response. Check the original upload.';
+            }
+        }
+        return 'The upload could not be confirmed. Check the original upload before retrying.';
     }
 }
