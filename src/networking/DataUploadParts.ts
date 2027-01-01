@@ -4,7 +4,11 @@
 import type { ConversationDataFile } from 'nexa-protocol/analytics/ConversationUploadTypes.js';
 import type { DataUploadTransfer } from 'nexa-protocol/analytics/DataUploadTypes.js';
 import type { WireError } from 'nexa-protocol/gateway/ProtocolEventTypes.js';
-import { dataUploadPartReceipt, error as wireError } from 'nexa-protocol/schema/Validators.js';
+import {
+    dataUploadPartAddress,
+    dataUploadPartReceipt,
+    error as wireError,
+} from 'nexa-protocol/schema/Validators.js';
 import { TransportError, TransportErrorCode } from './TransportError.js';
 
 /** One upload whose bytes travel as direct HTTP parts. */
@@ -46,6 +50,7 @@ export class DataUploadExpired extends TransportError {
 export class DataUploadParts {
     static readonly #maximumPartBytes: number = 64 * 1024 * 1024;
     static readonly #attempts: number = 5;
+    static readonly #storeAttempts: number = 3;
     static readonly #maximumDelayMs: number = 30_000;
     readonly #request: DataUploadPartsRequest;
     readonly #partBytes: number;
@@ -56,6 +61,10 @@ export class DataUploadParts {
     #next: number;
     #acknowledged: number;
     #file: ConversationDataFile | null = null;
+    /** Whether parts go straight to the file store. */
+    #direct: boolean;
+    /** Times in a row that the file store could not be reached. */
+    #unreached: number = 0;
 
     private constructor(request: DataUploadPartsRequest) {
         this.#request = request;
@@ -66,6 +75,11 @@ export class DataUploadParts {
             request.signal === undefined
                 ? this.#stop.signal
                 : AbortSignal.any([request.signal, this.#stop.signal]);
+        this.#direct =
+            this.#transfer.direct === true &&
+            request.offset % this.#partBytes === 0 &&
+            // Only pages of a secure address can hash.
+            globalThis.crypto?.subtle !== undefined;
         this.#next = request.offset;
         this.#acknowledged = request.offset;
     }
@@ -116,22 +130,14 @@ export class DataUploadParts {
     }
 
     async #part(start: number, end: number): Promise<void> {
-        const transfer: DataUploadTransfer = this.#transfer;
         const bytes: Blob = this.#request.source.slice(start, end);
         for (let attempt: number = 1; ; attempt += 1) {
             let response: Response | undefined;
             let body: unknown;
             try {
-                response = await fetch(
-                    `${this.#request.origin}${transfer.path}/${String(start)}?c=${transfer.capability}`,
-                    {
-                        method: 'POST',
-                        body: bytes,
-                        credentials: 'omit',
-                        redirect: 'error',
-                        signal: this.#signal,
-                    },
-                );
+                response = this.#direct
+                    ? await this.#store(start, bytes)
+                    : await this.#ask(start, '', bytes);
                 body = await DataUploadParts.#json(response);
             } catch {
                 this.#signal.throwIfAborted();
@@ -173,6 +179,80 @@ export class DataUploadParts {
                 remote,
             );
         }
+    }
+
+    /** One request to the gateway about the part at `start`. */
+    #ask(start: number, query: string, body?: Blob): Promise<Response> {
+        const { path, capability }: DataUploadTransfer = this.#transfer;
+        return fetch(`${this.#request.origin}${path}/${String(start)}?c=${capability}${query}`, {
+            method: 'POST',
+            ...(body === undefined ? {} : { body }),
+            credentials: 'omit',
+            redirect: 'error',
+            signal: this.#signal,
+        });
+    }
+
+    /**
+     * Sends one part straight to the file store and returns what the gateway says about it.
+     *
+     * @remarks
+     * The address covers exactly these bytes. Where the store cannot be reached, as behind some
+     * company networks, this and all later parts go through the gateway.
+     */
+    async #store(start: number, bytes: Blob): Promise<Response> {
+        const digest: ArrayBuffer = await crypto.subtle.digest(
+            'SHA-256',
+            await bytes.arrayBuffer(),
+        );
+        const sha256: string = Array.from(new Uint8Array(digest), (byte: number): string =>
+            byte.toString(16).padStart(2, '0'),
+        ).join('');
+        const part: string = `&length=${String(bytes.size)}&sha256=${sha256}`;
+        const given: Response = await this.#ask(start, `&step=address${part}`);
+        if (!given.ok) {
+            return given;
+        }
+        const address: unknown = await given.json();
+        if (!dataUploadPartAddress(address)) {
+            throw new TransportError(
+                TransportErrorCode.Protocol,
+                'Gateway offered an invalid address for an upload part',
+            );
+        }
+        let sent: Response;
+        try {
+            sent = await fetch(address.url, {
+                method: 'PUT',
+                headers: address.headers,
+                body: bytes,
+                credentials: 'omit',
+                redirect: 'error',
+                signal: this.#signal,
+            });
+            await sent.arrayBuffer();
+        } catch {
+            this.#signal.throwIfAborted();
+            this.#unreached += 1;
+            if (this.#unreached < DataUploadParts.#storeAttempts) {
+                throw new TransportError(
+                    TransportErrorCode.Connection,
+                    'The file store did not answer',
+                );
+            }
+            this.#direct = false;
+            return this.#ask(start, '', bytes);
+        }
+        this.#unreached = 0;
+        // An earlier try of the same bytes arrived, and only its answer was lost.
+        const present: boolean = sent.status === 412;
+        if (!sent.ok && !present) {
+            throw new TransportError(
+                TransportErrorCode.Connection,
+                `The file store answered with HTTP ${String(sent.status)}`,
+            );
+        }
+        return this.#ask(start, `&step=stored${part}`);
     }
 
     #accept(body: unknown, end: number): void {

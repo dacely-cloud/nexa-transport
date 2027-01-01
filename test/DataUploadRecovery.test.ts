@@ -368,7 +368,7 @@ it('checks the previously acknowledged upload ID before a new caller can send or
             'connect',
             'data.upload.start',
         ]);
-        expect(gateway.requests[1]?.params).toEqual(failure.original);
+        expect(gateway.requests[1]?.params).toEqual({ ...failure.original, direct: true });
         expect(gateway.httpRequests).toHaveLength(0);
     } finally {
         client.close();

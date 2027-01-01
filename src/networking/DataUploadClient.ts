@@ -192,7 +192,10 @@ export class DataUploadClient {
         signal?.throwIfAborted();
         const candidate: ConversationDataUpload = await client.call(
             Method.DataUploadStart,
-            original,
+            // A gateway that knows nothing of this refuses the question.
+            client.hello.features.methods.includes(Method.AccountStorage)
+                ? { ...original, direct: true }
+                : original,
             signal === undefined ? {} : { signal },
         );
         if (

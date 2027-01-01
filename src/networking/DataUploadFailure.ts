@@ -44,6 +44,11 @@ export class DataUploadFailure extends Error {
                 case 'closed':
                 case 'network':
                     return 'The connection was interrupted. Reconnect to resume the original upload.';
+                case 'budget-exhausted':
+                    // The gateway's own sentence says which limit is reached, with its numbers.
+                    return typeof cause.remote?.details?.['storage'] === 'string'
+                        ? cause.remote.message
+                        : 'There is no room for this file.';
                 case 'timeout':
                     return 'The upload timed out. Check the original upload for a saved file.';
                 case 'forbidden':
