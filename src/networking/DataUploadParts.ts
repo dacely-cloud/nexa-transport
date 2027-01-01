@@ -166,6 +166,12 @@ export class DataUploadParts {
             if (response.status === 401 && (remote === undefined || remote.code === 'auth')) {
                 throw new DataUploadExpired(remote);
             }
+            if (this.#arrived.has(start) && remote?.code === 'conflict' && remote.retryable) {
+                // The store has it, and the gateway is not done with the bytes before it.
+                attempt = 0;
+                await this.#delay(DataUploadParts.#backoff(1));
+                continue;
+            }
             if (
                 attempt < DataUploadParts.#attempts &&
                 (remote === undefined
@@ -201,7 +207,8 @@ export class DataUploadParts {
      * @remarks
      * The address covers exactly these bytes. Where the store cannot be reached, as behind some
      * company networks, this and all later parts go through the gateway. A part that arrived and
-     * whose confirmation was lost is only confirmed again, not sent again.
+     * whose confirmation was lost is only confirmed again, not sent again. The gateway says that it
+     * is still at the bytes before a part with a retryable conflict, which is not a failed try.
      */
     async #store(start: number, bytes: Blob): Promise<Response> {
         const arrived: string | undefined = this.#arrived.get(start);

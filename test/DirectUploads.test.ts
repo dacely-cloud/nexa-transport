@@ -32,7 +32,7 @@ interface DirectRun {
  * Uploads `bytes` in parts of four through a gateway that offers a file store.
  *
  * @param answers - The statuses with which the store answers; `null` breaks the connection
- * @param lost - How many confirmations the gateway answers with a broken proxy's error first
+ * @param lost - How many confirmations the gateway answers first as a broken proxy, or as too early
  */
 async function upload(
     bytes: Buffer,
@@ -95,7 +95,17 @@ async function upload(
         }
         if (step === 'stored' && broken > 0) {
             broken -= 1;
-            response.writeHead(502).end();
+            response.writeHead(broken % 2 === 0 ? 502 : 409).end(
+                broken % 2 === 0
+                    ? ''
+                    : JSON.stringify({
+                          error: {
+                              code: 'conflict',
+                              message: 'This part is still being taken; ask again',
+                              retryable: true,
+                          },
+                      }),
+            );
             return;
         }
         if (step === null) {
@@ -147,7 +157,7 @@ it('sends parts straight to the file store and only tells the gateway about them
 
 it('does not send a part again when only its confirmation was lost', async (): Promise<void> => {
     const bytes: Buffer = randomBytes(10);
-    const run: DirectRun = await upload(bytes, [], 2);
+    const run: DirectRun = await upload(bytes, [], 14);
     expect(run.stored.equals(bytes)).toBe(true);
     expect(run.sent).toBe(3);
 });
