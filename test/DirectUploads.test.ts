@@ -24,14 +24,23 @@ interface DirectRun {
     readonly stored: Buffer;
     readonly through: Buffer;
     readonly asked: readonly string[];
+    /** Parts that the store took. */
+    readonly sent: number;
 }
 
 /**
  * Uploads `bytes` in parts of four through a gateway that offers a file store.
  *
  * @param answers - The statuses with which the store answers; `null` breaks the connection
+ * @param lost - How many confirmations the gateway answers with a broken proxy's error first
  */
-async function upload(bytes: Buffer, answers: (number | null)[]): Promise<DirectRun> {
+async function upload(
+    bytes: Buffer,
+    answers: (number | null)[],
+    lost: number = 0,
+): Promise<DirectRun> {
+    let sent: number = 0;
+    let broken: number = lost;
     const stored: Map<number, Buffer> = new Map();
     const through: Map<number, Buffer> = new Map();
     const asked: string[] = [];
@@ -46,6 +55,7 @@ async function upload(bytes: Buffer, answers: (number | null)[]): Promise<Direct
             expect(request.headers['x-amz-content-sha256']).toBe(
                 createHash('sha256').update(body).digest('hex'),
             );
+            sent += 1;
             stored.set(Number(request.url?.slice(1)), body);
             response.writeHead(status ?? 200).end();
         })();
@@ -83,6 +93,11 @@ async function upload(bytes: Buffer, answers: (number | null)[]): Promise<Direct
             );
             return;
         }
+        if (step === 'stored' && broken > 0) {
+            broken -= 1;
+            response.writeHead(502).end();
+            return;
+        }
         if (step === null) {
             through.set(offset, request.body);
         }
@@ -114,7 +129,7 @@ async function upload(bytes: Buffer, answers: (number | null)[]): Promise<Direct
             'film.bin',
             { context: uploadContext, requestId: uploadId },
         );
-        return { result, stored: whole(stored), through: whole(through), asked };
+        return { result, stored: whole(stored), through: whole(through), asked, sent };
     } finally {
         client.close();
         await gateway.close();
@@ -128,6 +143,13 @@ it('sends parts straight to the file store and only tells the gateway about them
     expect(run.result.path).toBe('/workspace/film.bin');
     expect(run.stored.equals(bytes)).toBe(true);
     expect(run.asked).not.toContain('bytes');
+});
+
+it('does not send a part again when only its confirmation was lost', async (): Promise<void> => {
+    const bytes: Buffer = randomBytes(10);
+    const run: DirectRun = await upload(bytes, [], 2);
+    expect(run.stored.equals(bytes)).toBe(true);
+    expect(run.sent).toBe(3);
 });
 
 it('goes through the gateway where the file store cannot be reached', async (): Promise<void> => {

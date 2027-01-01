@@ -65,6 +65,8 @@ export class DataUploadParts {
     #direct: boolean;
     /** Times in a row that the file store could not be reached. */
     #unreached: number = 0;
+    /** What was said about the parts that the store has, by where they start. */
+    readonly #arrived: Map<number, string> = new Map<number, string>();
 
     private constructor(request: DataUploadPartsRequest) {
         this.#request = request;
@@ -198,9 +200,14 @@ export class DataUploadParts {
      *
      * @remarks
      * The address covers exactly these bytes. Where the store cannot be reached, as behind some
-     * company networks, this and all later parts go through the gateway.
+     * company networks, this and all later parts go through the gateway. A part that arrived and
+     * whose confirmation was lost is only confirmed again, not sent again.
      */
     async #store(start: number, bytes: Blob): Promise<Response> {
+        const arrived: string | undefined = this.#arrived.get(start);
+        if (arrived !== undefined) {
+            return await this.#ask(start, `&step=stored${arrived}`);
+        }
         const digest: ArrayBuffer = await crypto.subtle.digest(
             'SHA-256',
             await bytes.arrayBuffer(),
@@ -252,6 +259,7 @@ export class DataUploadParts {
                 `The file store answered with HTTP ${String(sent.status)}`,
             );
         }
+        this.#arrived.set(start, part);
         return this.#ask(start, `&step=stored${part}`);
     }
 
