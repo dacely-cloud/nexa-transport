@@ -135,6 +135,68 @@ it.each(['replay', 'renew', 'cancel', 'mismatch', 'lost body', 'partial JSON'])(
     },
 );
 
+it('resumes an upload after each of two cuts that outlast its tries', async (): Promise<void> => {
+    const gateway: TestGateway = new TestGateway();
+    const client: NexaClient = await NexaClient.connect({ url: await gateway.url() });
+    const file: ConversationDataFile = completed(12);
+    const cuts: Set<string> = new Set(['efgh', 'ijkl']);
+    let line: WebSocket | undefined;
+    let stored: number = 0;
+    let lost: number = 0;
+    let refused: number = 0;
+    gateway.admits = (): boolean => {
+        if (lost > 0 && lost < 5) {
+            return false;
+        }
+        refused += 1;
+        return refused > 2;
+    };
+    gateway.handler = (socket: WebSocket, request: Request): void => {
+        line = socket;
+        lost = 0;
+        refused = 0;
+        socket.send(
+            JSON.stringify({
+                id: request.id,
+                ok: true,
+                result: { ...admission(12, stored, 'receiving'), transfer: uploadTransfer(4, 1) },
+            }),
+        );
+    };
+    gateway.httpHandler = (request: HttpRequest, response: ServerResponse): void => {
+        if (cuts.delete(request.body.toString()) || lost > 0) {
+            lost += 1;
+            line?.terminate();
+            response.socket?.destroy();
+            return;
+        }
+        stored += request.body.length;
+        response.end(
+            JSON.stringify({
+                id: file.id,
+                offset: String(stored),
+                ...(stored === 12 ? { file } : {}),
+            }),
+        );
+    };
+    const release: () => void = client.onClose((): void => {
+        setTimeout((): void => client.resumeReconnect(), 100);
+    });
+    try {
+        await expect(
+            client.uploadData(new Blob(['abcdefghijkl']), file.filename, {
+                context: uploadContext,
+                requestId: 'long-cut',
+            }),
+        ).resolves.toEqual(file);
+        expect(cuts.size).toBe(0);
+    } finally {
+        release();
+        client.close();
+        await gateway.close();
+    }
+}, 30_000);
+
 it.each(['resume', 'abort', 'offline'])(
     'preserves a committed original after losing the finish WebSocket (%s)',
     async (mode: string): Promise<void> => {

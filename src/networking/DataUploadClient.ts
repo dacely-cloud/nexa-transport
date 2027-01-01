@@ -20,6 +20,8 @@ import { DataUploadExpired, DataUploadParts } from './DataUploadParts.js';
 /** Browser/Node bulk upload sends direct HTTP parts with exact acknowledgments to one immutable conversation target. */
 export class DataUploadClient {
     static readonly #renewals: number = 3;
+    /** Times in a row that an upload is taken up again without one more byte arriving. */
+    static readonly #recoveries: number = 3;
 
     /** New byte admission never infers a target or uses a replacement identity after an uncertain response. */
     public static async upload(
@@ -55,7 +57,7 @@ export class DataUploadClient {
         let upload: ConversationDataUpload | null = null;
         let partFailure: TransportError | null = null;
         let renewed: number = 0;
-        let recovering: boolean = false;
+        let recovered: number = 0;
         let prefix: bigint = 0n;
         for (;;) {
             let sending: boolean = false;
@@ -69,6 +71,9 @@ export class DataUploadClient {
                     BigInt(upload.offset) <= BigInt(previous.offset)
                 ) {
                     throw partFailure;
+                }
+                if (previous !== null && BigInt(upload.offset) > BigInt(previous.offset)) {
+                    recovered = 0;
                 }
                 options.onStarted?.(upload);
                 if (upload.state === 'canceled') {
@@ -116,15 +121,17 @@ export class DataUploadClient {
                     partFailure = null;
                     continue;
                 }
-                if (
-                    !recovering &&
-                    options.signal?.aborted !== true &&
-                    this.#recoverable(error) &&
-                    (client.connected || (await this.#restored(client, options.signal)))
-                ) {
-                    recovering = true;
-                    partFailure = sending ? error : null;
-                    continue;
+                if (options.signal?.aborted !== true && this.#recoverable(error)) {
+                    const held: boolean = client.connected;
+                    const allowed: number = held ? 1 : this.#recoveries;
+                    if (
+                        recovered < allowed &&
+                        (held || (await this.#restored(client, options.signal)))
+                    ) {
+                        recovered += 1;
+                        partFailure = held && sending ? error : null;
+                        continue;
+                    }
                 }
                 if (
                     upload?.state === 'receiving' &&
@@ -152,7 +159,7 @@ export class DataUploadClient {
         }
     }
 
-    /** Borrow the client's pending handshake. Cancellation or another disconnect ends observation. */
+    /** Waits as long as the client tries to connect again. Cancellation or its giving up ends the wait. */
     static async #restored(
         client: ClientConnection,
         signal: AbortSignal | undefined,
@@ -165,7 +172,7 @@ export class DataUploadClient {
         const release: () => void = client.onReconnect((): void => restored.resolve(true));
         let subscribing: boolean = true;
         const detach: () => void = client.onClose((): void => {
-            if (!subscribing) {
+            if (!subscribing && !client.reconnecting) {
                 stop();
             }
         });
